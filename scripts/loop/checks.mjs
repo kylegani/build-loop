@@ -6,11 +6,16 @@
 //
 //   node scripts/loop/checks.mjs --base origin/main [--only typecheck,lint]
 //
-// Each check is { name, command, when?, files? }:
-//   when   a pattern; the check runs only when a changed path matches it
-//   files  a pattern; the changed paths that match replace {files} in the
-//          command, and the check is skipped when none do
-// Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check] }.
+// Each check is { name, command, when?, files?, rerunFailed? }:
+//   when         a pattern; the check runs only when a changed path matches it
+//   files        a pattern; the changed paths that match replace {files} in the
+//                command, and the check is skipped when none do
+//   rerunFailed  { pattern, command }: pattern (one capture group) finds each
+//                failing test file in the output, and command ({files}) reruns
+//                only those once. A pass then makes them flaky, not failed: a
+//                failure in a file the change never touched is often a timer
+//                or a race.
+// Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check], flaky?: [file] }.
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -54,6 +59,7 @@ const files = [
 const failures = []
 const passed = []
 const skipped = []
+const flaky = []
 for (const check of config.checks) {
   if (only && !only.includes(check.name)) continue
   if (check.when && !files.some((f) => new RegExp(check.when).test(f))) {
@@ -70,8 +76,23 @@ for (const check of config.checks) {
     command = command.replace('{files}', picked.map(quote).join(' '))
   }
   const r = sh(command)
-  if (r.status === 0) passed.push(check.name)
-  else failures.push({ check: check.name, command, output: tail(r.output) })
+  if (r.status === 0) {
+    passed.push(check.name)
+    continue
+  }
+  const failing = check.rerunFailed
+    ? [...new Set([...r.output.matchAll(new RegExp(check.rerunFailed.pattern, 'gm'))].map((m) => m[1]).filter(Boolean))]
+    : []
+  if (!failing.length) {
+    failures.push({ check: check.name, command, output: tail(r.output) })
+    continue
+  }
+  const rerun = check.rerunFailed.command.replace('{files}', failing.map(quote).join(' '))
+  const again = sh(rerun)
+  if (again.status === 0) {
+    passed.push(check.name)
+    flaky.push(...failing)
+  } else failures.push({ check: check.name, command: rerun, output: `Failing: ${failing.join(', ')}\n${tail(again.output)}` })
 }
 console.info(
   JSON.stringify(
@@ -80,6 +101,7 @@ console.info(
       failures,
       passed,
       skipped,
+      ...(flaky.length ? { flaky } : {}),
       changedFiles: files.length,
       ...(config.checks.length ? {} : { note: 'No checks are set in loop.config.json.' }),
     },

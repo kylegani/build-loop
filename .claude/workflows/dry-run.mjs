@@ -3,7 +3,8 @@
 // results, and checks one behaviour: the agent cap, waves and dependencies,
 // previews, research, follow-ups, partial builds, the stop switch, the budget,
 // the run lock, audit mode, script checks before gates, one fix round, the
-// approver's merge and hand-back rules, and teardown on every exit.
+// approver's merge and hand-back rules, teardown on every exit, the owner
+// flow, the saved task graph, and fixers merged into a few groups.
 // Run it after every change to build-loop.js (scripts/loop/self-check.mjs does):
 //   node .claude/workflows/dry-run.mjs
 import { readFileSync } from 'node:fs'
@@ -86,6 +87,13 @@ function stubs(behaviour = {}) {
         findings: behaviour.stuckGate ? [finding] : [],
         followUps: ['elsewhere'],
       }
+    if (l.startsWith('own:')) {
+      const id = l.slice(4).replace(/(-pass\d+)?(-retry)?$/, '')
+      if (behaviour.owner) return behaviour.owner(id, l)
+      return { tasks: [built(id)], checks: 'checks pass' }
+    }
+    if (l.startsWith('review:')) return { gate: 'review', pass: !behaviour.reviewFinds, summary: 's', findings: behaviour.reviewFinds ? [finding] : [] }
+    if (l === 'load-tasks') return { tasks: behaviour.savedTasks ?? [] }
     if (l.startsWith('build:')) {
       const id = l.slice(6).replace(/-retry$/, '')
       const custom = behaviour.build?.[id]
@@ -99,7 +107,7 @@ function stubs(behaviour = {}) {
         gate: l,
         pass: behaviour.failGate !== l && behaviour.stuckGate !== l,
         summary: 's',
-        findings: [finding],
+        findings: behaviour.failGate === l && behaviour.gateFindings ? behaviour.gateFindings : [finding],
       }
     if (l.startsWith('integrate')) return { gate: 'checks', pass: true, summary: 'ok', findings: [] }
     if (l.startsWith('fix')) return { fixed: [], notFixed: [], changedFiles: [] }
@@ -563,6 +571,141 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
 {
   const r = await runLoop({ goal: 'g', model: 'sonnet', stages: ['build', 'verify'], tasks: [task('a')] })
   check('args.model forces one model for every agent', Object.values(r.models).every((m) => m === 'sonnet'))
+}
+
+// --- The owner flow ---------------------------------------------------------------
+{
+  const r = await runLoop({
+    goal: 'g',
+    flow: 'owner',
+    stages: ['build', 'verify', 'document'],
+    tasks: [task('a'), task('b', { dependsOn: ['a'] }), task('c', { ui: false, areas: ['data'] })],
+  })
+  check(
+    'the owner flow gives each task its own owner, in dependency order within its group',
+    r.calls.includes('own:a') && r.calls.includes('own:b') && r.calls.indexOf('own:a') < r.calls.indexOf('own:b'),
+  )
+  check('a task with no connections gets its own owner', r.calls.includes('own:c'))
+  check(
+    'the owner flow starts no per-task builders and no wave integrators',
+    !r.calls.some((l) => l.startsWith('build:') || l.startsWith('integrate:wave')),
+  )
+  check('the owner flow keeps to 2 agents at once', r.peak <= 2)
+  check(
+    'the loop runs a fresh review after the last owner of a connected group',
+    r.calls.indexOf('review:a+b') > r.calls.indexOf('own:b') && r.calls.includes('review:c'),
+  )
+  check('an owner is not told to start a reviewer itself', !/subagent_type/.test(r.prompts['own:a']))
+  check(
+    'an owner writes the tests first, runs the check script and commits',
+    /tests .*first/.test(r.prompts['own:a']) && /checks\.mjs --base origin\/develop/.test(r.prompts['own:a']) && /Commit it/.test(r.prompts['own:a']),
+  )
+  check(
+    'the owner flow runs one review gate in place of readiness, copy and docs',
+    r.calls.includes('gate:review') && !r.calls.some((l) => /^gate:(readiness|copy|docs)/.test(l)),
+  )
+  check('security still runs in the owner flow', r.calls.includes('gate:security'))
+  check('owners and the review gate run on Opus', r.models['own:a'] === 'opus' && r.models['gate:review'] === 'opus')
+}
+{
+  const r = await runLoop({ goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('a', { ui: false })] }, { reviewFinds: true })
+  check("one fixer takes the fresh review's findings", r.calls.includes('fix:review-a') && r.calls.indexOf('fix:review-a') > r.calls.indexOf('review:a'))
+}
+{
+  let firstTry = true
+  const r = await runLoop(
+    { goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('a', { ui: false })] },
+    {
+      owner: (id, l) => {
+        if (l === 'own:a' && firstTry) {
+          firstTry = false
+          return null
+        }
+        return { tasks: [built(id)], checks: 'ok' }
+      },
+    },
+  )
+  check('an owner that returns nothing gets one more owner', r.calls.includes('own:a-retry') && r.out.notDone.length === 0)
+}
+{
+  const r = await runLoop(
+    { goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('a', { ui: false }), task('b', { ui: false, dependsOn: ['a'] })] },
+    { owner: (id, l) => ({ tasks: [built(id, { status: l.includes('pass2') || id === 'b' ? 'done' : 'partial', notes: 'half' })], checks: 'ok' }) },
+  )
+  check(
+    'a task an owner left partial gets a second pass, and what depends on it waits for it',
+    r.calls.includes('own:a-pass2') && !r.calls.includes('own:b') && r.calls.includes('own:b-pass2'),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('shell', { designRisk: true })] })
+  check('a risky task in the owner flow is previewed once it is built', r.calls.indexOf('preview:shell') > r.calls.indexOf('own:shell'))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, withSettings({ flow: 'owner' }))
+  check('the flow setting picks the flow when a run passes none', r.calls.includes('own:a') && !r.calls.includes('build:a'))
+}
+{
+  const r = await runLoop({ goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a', { ui: false })] }, { failGate: 'gate:review' })
+  check('the owner flow fixes with one fixer', r.calls.includes('fix:r1-1') && !r.calls.includes('fix:r1-2'))
+}
+
+// --- Resume, verification scope, fixers ---------------------------------------------
+{
+  const r = await runLoop({ goal: 'g', stages: ['build'] }, { savedTasks: [task('a'), task('b', { dependsOn: ['a'] })] })
+  check(
+    'a run without the spec stage builds the task graph the spec saved',
+    r.calls.includes('load-tasks') && r.calls.includes('build:a') && r.calls.includes('build:b'),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['spec'] })
+  check('the spec stage is told to save the task graph', /tasks\.json/.test(r.prompts.spec || ''))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { start: { ...START, unfinishedTaskIds: ['z'] } })
+  check(
+    'verify waits while the state lists an unfinished task the run never loaded',
+    !r.calls.some((l) => l.startsWith('gate:')) && r.logs.some((m) => /never loaded \(z\)/.test(m)),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', base: 'abc123', stages: ['verify', 'approve'], tasks: [task('a')] })
+  check(
+    'args.base moves every diff, the checks and the risk check off the base branch',
+    /--base abc123/.test(r.prompts['control:checks']) &&
+      /git diff abc123\.\.\.HEAD/.test(r.prompts['gate:security']) &&
+      /risk --slug change --base abc123/.test(r.prompts['control:risk']),
+  )
+}
+{
+  const findings = ['src/a/x.ts:1', 'src/b/y.ts:2', 'src/c/z.ts:3', 'lib/d/w.ts:4', 'lib/e/v.ts:5'].map((where) => ({ ...finding, where }))
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { start: { ...START, config: { ...SETTINGS, maxFixers: 3 } }, failGate: 'gate:tests', gateFindings: findings },
+  )
+  check(
+    'findings in five folders go to at most three fixers',
+    r.calls.filter((c) => /^fix:r1-\d+$/.test(c)).length === 3 && r.logs.some((m) => /5 findings in 5 files, 3 fixers/.test(m)),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    withSettings({ softCaps: { ...SETTINGS.softCaps, 'gate:ui': 45 } }),
+  )
+  check(
+    "a label's own soft cap wins over its role's",
+    /Stop at about 45 tool calls/.test(r.prompts['gate:ui']) && /Stop at about 70 tool calls/.test(r.prompts['gate:tests']),
+  )
+}
+{
+  const off = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] })
+  const on = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { start: { ...START, graph: true } })
+  check(
+    'agents are pointed at the code graph only when the preflight found one',
+    !/graphify/.test(off.prompts['build:a']) && /graphify affected/.test(on.prompts['build:a']),
+  )
 }
 
 if (failures.length) {

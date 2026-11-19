@@ -1,7 +1,7 @@
 export const meta = {
   name: 'build-loop',
   description:
-    'Spec, research, design and build a change in waves, check it with scripts, CI and review gates, then merge it or hand it back to the owner with concerns',
+    'Spec, research, design and build a change (in waves, or one owner per group of connected tasks), check it with scripts, CI and review gates, then merge it or hand it back to the owner with concerns',
   whenToUse:
     'Any feature, redesign or cleanup that touches more than a couple of files, and the periodic readiness audit. Make the run its worktree first (node scripts/loop/run.mjs worktree --slug <slug>), enter it, and run this by scriptPath. The build-loop skill explains the stages and the args.',
   phases: [
@@ -12,12 +12,15 @@ export const meta = {
       detail: 'design, framework conventions, industry practice and vendor behaviour, each from its own kind of source',
     },
     { title: 'Preview', detail: 'new screens built alone and reviewed on screenshots first' },
-    { title: 'Build', detail: 'waves of tasks whose dependencies are done and whose files do not overlap' },
+    {
+      title: 'Build',
+      detail: 'waves of tasks whose files do not overlap, or one owner per task in each group of connected tasks',
+    },
     { title: 'Integrate', detail: 'the check script and a commit after each wave' },
     { title: 'Checks', detail: "the project's own checks, run by script" },
     { title: 'CI', detail: 'push the branch, open the pull request, read its checks' },
-    { title: 'Verify', detail: 'tests, ui, api, copy, security, docs, readiness' },
-    { title: 'Fix', detail: 'one round of fixers grouped by file, then the lead' },
+    { title: 'Verify', detail: 'tests, ui, api, copy, security, docs, readiness (or one review gate in the owner flow)' },
+    { title: 'Fix', detail: 'one round of a few fixers grouped by task or folder, then the lead' },
     { title: 'Audit', detail: 'the whole repo against the readiness standard, turned into tasks' },
     { title: 'Document', detail: 'record conventions and write the run report' },
     { title: 'Approve', detail: 'merge and check the deployed site, or hand back to the owner' },
@@ -46,19 +49,29 @@ export const meta = {
 //   model, maxParallel, effort, useAgentTypes, turnCap   override the settings
 //   allowOverBudget build and fix even when the spend is over budget
 //   decisions       decisions the owner made during the work, for the docs gate to chase
+//   base            the commit the checks, gates and risk check diff against
+//                   (default origin/<baseBranch>); set it to the commit before
+//                   work already merged to verify that work after the fact
+//   flow            overrides the flow setting: 'waves' (the default: a builder per task, an integrator per
+//                   wave, seven gates, a few fixers) or 'owner' (one owner per
+//                   task builds, tests and commits it, in dependency order
+//                   within each group of connected tasks; a fresh review after
+//                   each group; one combined review gate; one fixer). Compare
+//                   the two on tokens per merged change, CI passing first time,
+//                   hand-backs and wall-clock time, and keep the winner.
 // Acceptance statements are tagged [unit], [e2e], [ui], [deployed] or
 // [script] for the check that proves them.
 // ---------------------------------------------------------------------------
-const VERSION = '1.0'
+const VERSION = '2.0'
 const A = args || {}
 if (!A.goal) throw new Error('build-loop needs args.goal')
 const SLUG = A.slug || 'change'
 const RUN_ID = A.runId || SLUG
 const STAGES = A.stages || ['spec', 'research', 'build', 'verify', 'document', 'approve', 'retro']
 const has = (s) => STAGES.includes(s)
-const GATES = A.gates || ['tests', 'ui', 'api', 'copy', 'security', 'docs', 'readiness']
 const RUN_DIR = `docs/build-loop/runs/${SLUG}`
 const SPEC_PATH = `${RUN_DIR}/spec.md`
+const TASKS_PATH = `${RUN_DIR}/tasks.json`
 const CI_POLLS = 9
 log(`build-loop ${VERSION}: ${SLUG}`)
 
@@ -110,23 +123,38 @@ const control = async (cmd, label, phaseName, tries = 2) => {
 const quote = (value) => `'${JSON.stringify(value).replace(/'/g, "'\\''")}'`
 
 phase('Preflight')
-const planned = { builder: (A.tasks || []).filter((t) => !t.skip).length, gate: GATES.length + 1 }
+// A rough plan for the cost estimate, before the settings are read.
+const planned = {
+  [A.flow === 'owner' ? 'own' : 'build']: (A.tasks || []).filter((t) => !t.skip).length,
+  gate: 7,
+}
 const pre = await control(
   `node scripts/loop/run.mjs start --slug ${SLUG} --run ${RUN_ID} --planned ${quote(planned)}`,
   'start',
 )
 if (!pre.ok) throw new Error(pre.reason || 'The preflight failed.')
 CONFIG = { ...CONFIG, ...pre.config }
+const FLOW = (A.flow || CONFIG.flow) === 'owner' ? 'owner' : 'waves'
+// The owner flow folds readiness, copy and docs into one 'review' gate,
+// because each of those gates re-read the same diff cold.
+const GATES =
+  A.gates ||
+  (FLOW === 'owner'
+    ? ['tests', 'review', 'security', 'ui', 'api']
+    : ['tests', 'ui', 'api', 'copy', 'security', 'docs', 'readiness'])
 const MODEL = A.model ?? CONFIG.model
 const MAX_PARALLEL = Math.max(1, A.maxParallel ?? CONFIG.maxParallel)
 const EFFORT = A.effort || CONFIG.effort
 const TYPES = A.useAgentTypes ?? CONFIG.useAgentTypes
 const TURN_CAP = A.turnCap ?? CONFIG.turnCap
 const FIXER_CAP = CONFIG.fixerTurnCap || 60
+const FIX_GROUPS = FLOW === 'owner' ? 1 : Math.max(1, CONFIG.maxFixers || 3)
 const MAX_FIX = A.maxFixRounds ?? CONFIG.maxFixRounds ?? 1
 const DONE_BEFORE = new Set(pre.done || [])
 const OWNER = CONFIG.owner || 'the maintainer'
 const BASE = CONFIG.baseBranch || 'main'
+const DIFF_BASE = A.base || `origin/${BASE}`
+const GRAPH = Boolean(pre.graph)
 const BRANCH = `${CONFIG.branchPrefix || 'loop/'}${SLUG}`
 const GITHUB = Boolean(CONFIG.ci && CONFIG.ci.provider === 'github')
 const MERGE_MODE = GITHUB && CONFIG.approve && CONFIG.approve.mode === 'merge'
@@ -139,7 +167,7 @@ const COMMIT_FORM =
     ? 'one conventional commit, `type(scope): subject` (feat for a new capability, fix for a correction)'
     : 'one commit with a short subject line'
 log(
-  `Preflight: ${MAX_PARALLEL} agents at once, effort ${EFFORT}, agent types ${TYPES ? 'on' : 'off'}, CI ${GITHUB ? 'on GitHub' : 'off'}, approve ${MERGE_MODE ? 'merges' : 'hands back'}. ${DONE_BEFORE.size} tasks done in earlier runs. Estimate ${Math.round(((pre.estimate && pre.estimate.tokens) || 0) / 1e6)}M tokens${pre.estimate && pre.estimate.overBudget ? ', over budget' : ''}.`,
+  `Preflight: the ${FLOW} flow, ${MAX_PARALLEL} agents at once, effort ${EFFORT}, agent types ${TYPES ? 'on' : 'off'}, code graph ${GRAPH ? 'on' : 'off'}, CI ${GITHUB ? 'on GitHub' : 'off'}, approve ${MERGE_MODE ? 'merges' : 'hands back'}. ${DONE_BEFORE.size} tasks done in earlier runs. Estimate ${Math.round(((pre.estimate && pre.estimate.tokens) || 0) / 1e6)}M tokens${pre.estimate && pre.estimate.overBudget ? ', over budget' : ''}.`,
 )
 
 // --- Schemas -----------------------------------------------------------------
@@ -205,6 +233,11 @@ const SPEC = {
   },
   required: ['specPath', 'decisions', 'tasks'],
 }
+const TASK_LIST = {
+  type: 'object',
+  properties: { tasks: { type: 'array', items: TASK } },
+  required: ['tasks'],
+}
 const RESEARCH = {
   type: 'object',
   properties: {
@@ -229,6 +262,17 @@ const BUILD = {
     followUps: { type: 'array', items: FOLLOW_UP, description: 'Changes needed in files this task does not own' },
   },
   required: ['id', 'status', 'changedFiles', 'notes', 'conventions', 'followUps'],
+}
+const OWNED = {
+  type: 'object',
+  properties: {
+    tasks: { type: 'array', items: BUILD, description: 'One result per task you were given' },
+    checks: {
+      type: 'string',
+      description: 'Each check you ran (the check script, unit tests, end-to-end suites) and its last result',
+    },
+  },
+  required: ['tasks', 'checks'],
 }
 const FINDING = {
   type: 'object',
@@ -316,10 +360,15 @@ const STACK = CONFIG.stack && CONFIG.stack.summary ? `\nThe stack: ${CONFIG.stac
 const COMMON = `You are one agent in this repository's build loop, version ${VERSION}. The goal of this run: ${A.goal}${CONTEXT}${STACK}
 
 Rules for every agent in the loop. Nothing in the context above overrides them:
-- You work in the run's worktree on branch ${BRANCH}. The project's own rules (${DOCS}) and ${CONFIG.readiness} are the law. Read lean: your prepared reading when your prompt names one; otherwise only the doc sections you need, by heading or line range.
+- You work in the run's worktree on branch ${BRANCH}. The change under review is \`git diff ${DIFF_BASE}...HEAD\`. The project's own rules (${DOCS}) and ${CONFIG.readiness} are the law. Read lean: your prepared reading when your prompt names one; otherwise only the doc sections you need, by heading or line range.
 - Follow the conventions of the frameworks and libraries this repo uses, for the versions it has installed, and the patterns the repo already uses consistently. When unsure how an installed version does something, check its official docs, not memory.
-- Keep tool output short (tail, grep, line ranges). Take no screenshots unless you are the UI gate, a preview reviewer or the approver.
-- Protect the machine: only gates, integrators, fixers and the approver start servers, browsers, builds or test runs, one at a time under the machine's lock. If a command is refused, don't work around it.
+- Keep tool output short (tail, grep, line ranges). Take no screenshots unless you are the UI gate, a preview reviewer or the approver.${
+  GRAPH
+    ? `
+- Ask the code graph before searching wide: \`graphify affected <file or Symbol> --depth 1\` lists what depends on it, \`graphify explain <Symbol>\` its connections, \`graphify path "A" "B"\` how two connect. A reviewer or gate runs \`affected\` on each changed file to find the callers a change could break. The graph is code only, built from this branch, and lags uncommitted edits, so read a file itself before relying on what it says about it. Never run \`graphify extract\`, \`update\` or \`watch\`: scripts/loop/context.mjs keeps the graph current.`
+    : ''
+}
+- Protect the machine: only owners, gates, integrators, fixers and the approver start servers, browsers, builds or test runs, one at a time under the machine's lock. If a command is refused, don't work around it.
 - If .loop/stop exists in the main checkout, stop at once and report what you did and what is left.
 - Never touch production, a shared database, ${(CONFIG.protectedBranches || []).join(', ') || 'a protected branch'}, or another branch. Never kill a process you didn't start. Never stash.
 - Touch only the files your task owns; changes needed elsewhere are follow-ups in your result.
@@ -329,6 +378,8 @@ ${LESSONS ? `\nLessons from earlier runs:\n${LESSONS}` : ''}`
 
 const ROLE_EFFORT = { spec: 'high', fixer: 'high', reviewer: 'high', approver: 'high' }
 const SOFT_CAPS = CONFIG.softCaps || {}
+// A label's own cap ("gate:ui") wins over its role's.
+const capFor = (role, label) => (label && SOFT_CAPS[label]) || SOFT_CAPS[role]
 // Each role runs on the model its work needs (models in the settings). A role
 // listed in strongWhen moves to the strong model when the work has one of its
 // marks: a builder whose task has a screen, a design risk, auth, the API or a
@@ -350,7 +401,7 @@ const run = (role, prompt, opts = {}) => {
   const { marks, ...rest } = opts
   const model = rest.model || modelFor(role, marks)
   return agent(
-    `${COMMON}\n\n${prompt}${SOFT_CAPS[role] ? `\n\nStop at about ${SOFT_CAPS[role]} tool calls: return what you have found or done so far, in the schema, and say what is left.` : ''}`,
+    `${COMMON}\n\n${prompt}${capFor(role, rest.label) ? `\n\nStop at about ${capFor(role, rest.label)} tool calls: return what you have found or done so far, in the schema, and say what is left.` : ''}`,
     {
       ...(model ? { model } : {}),
       effort: ROLE_EFFORT[role] || EFFORT,
@@ -381,6 +432,7 @@ async function pool(items, n, fn) {
 
 const result = {
   version: VERSION,
+  flow: FLOW,
   tasks: [],
   built: [],
   decisions: [],
@@ -403,7 +455,7 @@ let approval = null
 // The check script's failures, one per check, with the error text a fixer
 // starts from. A runner failure counts as a failed check, never as a pass.
 const runChecks = async (label) => {
-  const r = await control(`node scripts/loop/checks.mjs --base origin/${BASE}`, label, 'Checks')
+  const r = await control(`node scripts/loop/checks.mjs --base ${DIFF_BASE}`, label, 'Checks')
   if (r.runnerFailed) return { ok: false, failures: [{ check: 'runner', output: r.reason }] }
   return r
 }
@@ -472,7 +524,7 @@ try {
     phase('Spec')
     const spec = await run(
       'spec',
-      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner.`,
+      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage.${GRAPH ? ' To decide which files a task owns and which tasks depend on each other, run `graphify affected <file> --depth 1` on the files you expect to change instead of reading through the codebase.' : ''} Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner.`,
       { label: 'spec', phase: 'Spec', schema: SPEC },
     )
     if (!spec) throw new Error('The spec agent returned nothing')
@@ -553,15 +605,22 @@ try {
     (CONFIG.builderChecks || []).length
       ? `run these on your files only, once: ${CONFIG.builderChecks.map((c) => `\`${fill(c, t.files)}\``).join(', ')}`
       : 'run the fast checks on your own files only (the linter with fix, the unit tests near them)'
-  const buildPrompt = (t) => `Build task "${t.id}": ${t.title}
+  const taskBrief = (t) => `"${t.id}": ${t.title}
 
 ${t.brief}
 
 You own these files and folders, and only these: ${t.files.join(', ')}
 Readiness answers for this task: ${t.readiness || `none given: hold the task to ${CONFIG.readiness}`}
-Acceptance:${(t.acceptance || []).map((a) => `\n- ${a}`).join('')}
+Acceptance:${(t.acceptance || []).map((a) => `\n- ${a}`).join('')}`
+  const hasResearch = (t) => (t.researchDocs || []).filter(Boolean).length > 0
+  const contextCmd = (t) =>
+    `node scripts/loop/context.mjs --task ${t.id} --areas ${(t.areas || []).join(',') || 'none'} --sections "${(t.sections || []).join(',')}"${hasResearch(t) ? ` --research ${t.researchDocs.filter(Boolean).join(',')}` : ''} --files ${t.files.join(',')}`
+  const RESEARCH_RULE = "Follow the research decisions; cite a design decision's chosen reference in the component's doc comment."
+  const SCREEN_RULE =
+    "Design a task with a screen yourself with the screen-design skill, from its research decision: name the shape, diff against the project's closest existing screen, climb the surface ladder no higher than needed, and design every state (full, empty, loading, failed)."
+  const buildPrompt = (t) => `Build task ${taskBrief(t)}
 
-Start by running \`node scripts/loop/context.mjs --task ${t.id} --areas ${(t.areas || []).join(',') || 'none'} --sections "${(t.sections || []).join(',')}"${(t.researchDocs || []).filter(Boolean).length ? ` --research ${t.researchDocs.filter(Boolean).join(',')}` : ''} --files ${t.files.join(',')}\` and read the file it writes: it replaces reading the docs in full.${(t.researchDocs || []).filter(Boolean).length ? " Follow the research decisions; cite a design decision's chosen reference in the component's doc comment." : ''}${t.ui ? "\nThis task has a screen. Design it yourself with the screen-design skill, from its research decision: name the shape, diff against the project's closest existing screen, climb the surface ladder no higher than needed, and design every state (full, empty, loading, failed). You can't render it; the preview or UI gate will." : ''}
+Start by running \`${contextCmd(t)}\` and read the file it writes: it replaces reading the docs in full.${hasResearch(t) ? ` ${RESEARCH_RULE}` : ''}${t.ui ? `\nThis task has a screen. ${SCREEN_RULE} You can't render it; the preview or UI gate will.` : ''}
 An earlier run may have been cut off part way, so check \`git diff --stat -- <your files>\` and carry on from what is there.
 Stop at about ${TURN_CAP} tool calls: if the task isn't finished by then, return status "partial" with what is left in notes.
 When the code is written, ${builderChecks(t)}. Don't typecheck the whole project, build or run end-to-end tests: the integrator, the gates and CI do. List every change you need in a file you don't own as a follow-up, marking decision: true on one that needs the lead or ${OWNER} to choose, and every convention you set.`
@@ -676,14 +735,32 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         tasks.push(t)
         ids.add(t.id)
       }
+    // A run split as spec and research, then the rest, used to lose its task
+    // graph: the preflight relays the pending list only while it is short. The
+    // spec stage writes tasks.json, and an agent reads it back into the task
+    // schema here. It loads whenever this run has no spec stage and no tasks
+    // were passed, because the state's pending list can be partial.
+    if (!A.tasks && !has('spec')) {
+      const saved = await run(
+        'integrator',
+        `Read ${TASKS_PATH}, the task graph the spec stage saved. Return its tasks exactly as written: every task, every field, word for word, nothing added, removed or summarised. Change no file. If the file doesn't exist or isn't JSON, return an empty list.`,
+        { label: 'load-tasks', phase: 'Build', schema: TASK_LIST, effort: 'low' },
+      ).catch(() => null)
+      for (const t of (saved && saved.tasks) || [])
+        if (!ids.has(t.id) && !DONE_BEFORE.has(t.id)) {
+          tasks.push(t)
+          ids.add(t.id)
+        }
+      if (saved && saved.tasks && saved.tasks.length) log(`Loaded ${saved.tasks.length} tasks from ${TASKS_PATH}`)
+    }
     const missing = (pre.pendingTaskIds || []).filter((id) => !ids.has(id) && !DONE_BEFORE.has(id))
     if (missing.length)
       log(
-        `The state lists ${missing.length} pending tasks too long to relay (${missing.join(', ')}); pass them as args.tasks to build them.`,
+        `The state lists ${missing.length} pending tasks that neither the preflight nor ${TASKS_PATH} carried (${missing.join(', ')}); pass them as args.tasks to build them.`,
       )
     if (!tasks.length)
       throw new Error(
-        `Nothing to build for ${SLUG}: no tasks were passed, the state holds none pending, and the spec stage is off. Pass tasks, or run the spec or audit stage first.`,
+        `Nothing to build for ${SLUG}: no tasks were passed, the state holds none pending, ${TASKS_PATH} has none, and the spec stage is off. Pass tasks, or run the spec or audit stage first.`,
       )
     openFollowUps.push(...(pre.openFollowUps || []))
     followCount = tasks.filter((t) => t.id.startsWith('follow-')).length
@@ -692,7 +769,136 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
     let allowance = Infinity
     let wave = 0
     const remaining = () => tasks.filter((t) => !done.has(t.id) && !blocked.has(t.id))
-    while (!stopped && remaining().length && allowance > 0) {
+    const overBudget = async () => {
+      const spent = await control('node scripts/loop/run.mjs usage', 'usage')
+      if (A.allowOverBudget || !(spent.context > CONFIG.budgetTokens)) return false
+      log(
+        `Build paused: the run has read ${Math.round(spent.context / 1e6)}M tokens against a ${Math.round(CONFIG.budgetTokens / 1e6)}M budget.`,
+      )
+      return true
+    }
+    const preview = async (t) => {
+      if (!SCREENS) return
+      const review = await run(
+        'gate',
+        `Preview review of task "${t.id}" (${t.title}) before anything builds on it. Use the screen-verify skill on these screens only: ${(t.routes || []).join(', ') || 'the screens it changed'}. Judge it strictly against the project's design docs, the screen-design skill and its research decision. Fix nothing.`,
+        { label: `preview:${t.id}`, phase: 'Preview', schema: GATE, marks: ['preview'] },
+      )
+      if (review && !review.pass)
+        await run(
+          'fixer',
+          `Fix the preview findings for task "${t.id}" in its files (${t.files.join(', ')}):\n${review.findings.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} Fix: ${f.fix}`).join('\n')}\n\nBefore you return, shoot the screens you changed with the screen-verify skill's script and look at them.${FLOW === 'owner' ? ` Then commit as ${COMMIT_FORM}${TRAILER}.` : ''}`,
+          { label: `fix:preview-${t.id}`, phase: 'Preview', schema: FIX },
+        )
+    }
+
+    // --- The owner flow ------------------------------------------------------
+    // Tasks are grouped by their dependencies (a task, what it depends on and
+    // what depends on it). Each task gets one owner, in dependency order within
+    // its group, who writes the tests first, builds, runs the checks a waves
+    // builder can't, and commits. After the group's last owner the loop starts
+    // a fresh reviewer that never saw the owners' reasoning, and one fixer
+    // takes what it found. The loop runs that review because an agent inside a
+    // workflow can't start a subagent of its own.
+    const ownerPrompt = (t) => `You own task ${taskBrief(t)}
+
+Build it, prove it with tests, and commit it. Prepared reading: \`${contextCmd(t)}\`${hasResearch(t) ? `\n${RESEARCH_RULE}` : ''}
+
+How to work:
+1. Run the prepared-reading command and read the file it writes: it replaces reading the docs in full. If an earlier owner left work (\`git log --oneline ${DIFF_BASE}..HEAD\`, \`git status\`), carry on from it.
+2. Write the unit tests and the end-to-end tests for its acceptance statements first, and run the unit tests to see them fail. Then write the code until they pass.
+3. Check it yourself: ${(CONFIG.builderChecks || []).length ? `${CONFIG.builderChecks.map((c) => `\`${fill(c, t.files)}\``).join(', ')}, then ` : ''}\`node scripts/loop/checks.mjs --base ${DIFF_BASE}\`${(t.projects || []).length && CONFIG.tests && CONFIG.tests.e2e ? `, and the end-to-end suites it touches (${t.projects.join(', ')}) with \`${CONFIG.tests.e2e}\`` : ''}. The heavy lock allows one of these on the machine at a time: if it is busy or a command is refused, say so in checks and carry on, because CI runs them.
+4. Commit it as ${COMMIT_FORM}${TRAILER}.
+${t.ui ? `${SCREEN_RULE} A screenshot review runs after you for a task with a design risk, and the UI gate for every screen.\n` : ''}
+A fresh reviewer reads the group's change after its last owner, so don't review your own work beyond the checks. Touch only the files this task owns. If you didn't finish, return status "partial" with what is left in notes. Return the task's result and each check you ran with its last result.`
+    const groupsOf = (todo) => {
+      const parent = Object.fromEntries(todo.map((t) => [t.id, t.id]))
+      const root = (id) => (parent[id] === id ? id : (parent[id] = root(parent[id])))
+      for (const t of todo) for (const d of t.dependsOn || []) if (d in parent) parent[root(d)] = root(t.id)
+      const byRoot = {}
+      for (const t of todo) (byRoot[root(t.id)] = byRoot[root(t.id)] || []).push(t)
+      const inOrder = (list) => {
+        const out = []
+        const seen = new Set()
+        const visit = (t) => {
+          if (seen.has(t.id)) return
+          seen.add(t.id)
+          for (const d of t.dependsOn || []) {
+            const o = list.find((x) => x.id === d)
+            if (o) visit(o)
+          }
+          out.push(t)
+        }
+        list.forEach(visit)
+        return out
+      }
+      return Object.values(byRoot).map(inOrder)
+    }
+    const ownOne = async (t, suffix) => {
+      const label = `own:${t.id}${suffix}`
+      const opts = { phase: 'Build', schema: OWNED, marks: marksOf(t) }
+      const first = await run('owner', ownerPrompt(t), { label, ...opts })
+      if (first) return first
+      log(`${label} returned nothing; one more owner carries on from what is committed`)
+      return run(
+        'owner',
+        `${ownerPrompt(t)}\n\nAn earlier owner of this task ended without a result. Start from \`git log --oneline ${DIFF_BASE}..HEAD\` and \`git status\`, and finish what it left.`,
+        { label: `${label}-retry`, ...opts },
+      )
+    }
+    const ownGroup = async (group, suffix) => {
+      for (const t of group) {
+        // A dependency left partial or blocked holds this task back; a second
+        // pass, or the lead, picks it up.
+        if ((t.dependsOn || []).some((d) => !done.has(d))) continue
+        const o = await ownOne(t, suffix)
+        const r = (o && (o.tasks || []).find((x) => x.id === t.id)) || {
+          id: t.id,
+          status: 'blocked',
+          changedFiles: [],
+          notes: o ? 'The owner returned no result for this task.' : 'Two owners returned no result.',
+          conventions: [],
+          followUps: [],
+        }
+        absorb(t, r)
+      }
+      const built = group.filter((t) => done.has(t.id))
+      if (!built.length) return
+      const name = built.map((t) => t.id).join('+')
+      const review = await run(
+        'reviewer',
+        `Fresh review of a change you didn't see being built, for these tasks: ${built.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}. Read \`git diff ${DIFF_BASE}...HEAD\` on those files and review it against ${CONFIG.readiness}, the security-check skill's checklist and the project's writing rules.${GRAPH ? ' Run `graphify affected <file> --depth 1` on each changed file to find the callers a change could break.' : ''} Check each acceptance statement has a test:\n${built.flatMap((t) => (t.acceptance || []).map((a) => `- ${t.id}: ${a}`)).join('\n')}\nEvery finding needs evidence (file and line). Fix nothing.`,
+        { label: `review:${name}${suffix}`, phase: 'Build', schema: GATE },
+      )
+      if (review && review.findings.length) {
+        const fix = await run(
+          'fixer',
+          `Fix the fresh review's findings for tasks ${built.map((t) => t.id).join(', ')}, in their files (${built.flatMap((t) => t.files).join(', ')}):\n${review.findings.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}\n\nFix every blocker and major and the quick safe minors, re-run the checks they touch, and commit as ${COMMIT_FORM}${TRAILER}. If a finding is wrong, say why. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation goes in notFixed as a decision for the lead.`,
+          { label: `fix:review-${name}${suffix}`, phase: 'Build', schema: FIX },
+        )
+        log(
+          `${name}: the fresh review found ${review.findings.length}${fix ? `, ${fix.fixed.length} fixed${fix.notFixed.length ? `. Left: ${fix.notFixed.join('; ')}` : ''}` : ', and the fixer returned nothing'}`,
+        )
+      } else if (review) log(`${name}: the fresh review found nothing`)
+    }
+    for (let pass = 0; FLOW === 'owner' && pass < 2 && !stopped && remaining().length && allowance > 0; pass++) {
+      const groups = groupsOf(remaining())
+      log(`Owners${pass ? ` (pass ${pass + 1})` : ''}: ${groups.map((g) => g.map((t) => t.id).join(' > ')).join(' | ')}`)
+      const suffix = pass ? `-pass${pass + 1}` : ''
+      await pool(groups, MAX_PARALLEL, (g) => ownGroup(g, suffix))
+      for (const t of groups.flat().filter((x) => x.designRisk && done.has(x.id))) {
+        await preview(t)
+        t.designRisk = false
+      }
+      const follows = followUpTasks()
+      tasks.push(...follows)
+      for (const f of follows) ids.add(f.id)
+      await record(`owners-${pass + 1}`)
+      if (await overBudget()) allowance = 0
+    }
+
+    // --- The waves flow ------------------------------------------------------
+    while (FLOW === 'waves' && !stopped && remaining().length && allowance > 0) {
       // Risky tasks go first, alone, and only their prerequisites may build
       // before them.
       const risky = remaining().filter((t) => t.designRisk)
@@ -725,19 +931,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         log(`Preview: ${t.id}`)
         const r = await buildOne(t, 'Preview')
         allowance -= 1
-        if (r && r.status === 'done' && SCREENS) {
-          const review = await run(
-            'gate',
-            `Preview review of task "${t.id}" (${t.title}) before anything builds on it. Use the screen-verify skill on these screens only: ${(t.routes || []).join(', ') || 'the screens it changed'}. Judge it strictly against the project's design docs, the screen-design skill and its research decision. Fix nothing.`,
-            { label: `preview:${t.id}`, phase: 'Preview', schema: GATE, marks: ['preview'] },
-          )
-          if (review && !review.pass)
-            await run(
-              'fixer',
-              `Fix the preview findings for task "${t.id}" in its files (${t.files.join(', ')}):\n${review.findings.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} Fix: ${f.fix}`).join('\n')}\n\nBefore you return, shoot the screens you changed with the screen-verify skill's script and look at them.`,
-              { label: `fix:preview-${t.id}`, phase: 'Preview', schema: FIX },
-            )
-        }
+        if (r && r.status === 'done') await preview(t)
         t.designRisk = false
         absorb(t, r)
       } else {
@@ -765,18 +959,12 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         .map((b) => `${b.id}: ${b.notes.slice(0, 160)}`)
       const integration = await run(
         'integrator',
-        `Wave ${wave} just finished. Run \`node scripts/loop/checks.mjs --base origin/${BASE}\` once and fix only what fails where the tasks meet (imports, types, shared components, tests that asserted the old behaviour). Then commit everything in the worktree as ${COMMIT_FORM}, with a body that says what the wave built${TRAILER}. Return the check script's result.\n\nBuilt in this wave:\n${builtThisWave.map((b) => `- ${b}`).join('\n') || '- nothing finished'}`,
+        `Wave ${wave} just finished. Run \`node scripts/loop/checks.mjs --base ${DIFF_BASE}\` once and fix only what fails where the tasks meet (imports, types, shared components, tests that asserted the old behaviour). Then commit everything in the worktree as ${COMMIT_FORM}, with a body that says what the wave built${TRAILER}. Return the check script's result.\n\nBuilt in this wave:\n${builtThisWave.map((b) => `- ${b}`).join('\n') || '- nothing finished'}`,
         { label: `integrate:wave-${wave}`, phase: 'Integrate', schema: GATE },
       )
       if (integration && !integration.pass) log(`Checks after wave ${wave} still failing: ${integration.summary}`)
       await record(wave)
-      const spent = await control('node scripts/loop/run.mjs usage', 'usage')
-      if (!A.allowOverBudget && spent.context > CONFIG.budgetTokens) {
-        log(
-          `Build paused: the run has read ${Math.round(spent.context / 1e6)}M tokens against a ${Math.round(CONFIG.budgetTokens / 1e6)}M budget.`,
-        )
-        allowance = 0
-      }
+      if (await overBudget()) allowance = 0
     }
     if (blocked.size) log(`Blocked tasks: ${[...blocked].join(', ')}`)
     if (remaining().length && allowance <= 0)
@@ -797,8 +985,19 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
       return Boolean(o) && !done.has(d) && waitsOnBlocked(o, seen)
     })
   const leftOut = has('build') ? tasks.filter((t) => !done.has(t.id)) : []
+  // Every planned task the state knows is unfinished, whatever this run
+  // loaded. Gates, docs and the approver over part of a change read as much as
+  // over all of it, and their verdict is about the wrong thing.
+  const unseen = (pre.unfinishedTaskIds || []).filter((id) => !ids.has(id) && !done.has(id))
+  if (has('build') && unseen.length)
+    log(
+      `The state lists ${unseen.length} unfinished tasks this run never loaded (${unseen.join(', ')}). Verify and approve wait until they are built.`,
+    )
   const allBuilt =
-    !has('build') || (leftOut.every((t) => waitsOnBlocked(t)) && (!leftOut.length || tasks.some((t) => done.has(t.id))))
+    !has('build') ||
+    (!unseen.length &&
+      leftOut.every((t) => waitsOnBlocked(t)) &&
+      (!leftOut.length || tasks.some((t) => done.has(t.id))))
   const checked = tasks.filter((t) => !leftOut.includes(t))
   const projects = [...new Set(checked.flatMap((t) => t.projects || []))]
   const uiTasks = checked.filter((t) => t.ui)
@@ -826,8 +1025,8 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
     api: () =>
       `Gate: API. These tasks change an API other code or other people depend on: ${apiTasks.map((t) => t.id).join(', ')}. Check every change a client can see: a removed or renamed field, a field whose type or meaning changed, a request field that became required, a changed status code or error shape, a removed route. Each of these breaks existing clients and is a blocker whose fix is a decision for ${OWNER} (a new version, a deprecation period), never a quiet code change. Check new fields and routes are documented the way the repo documents its API, and that any generated API description (an OpenAPI file, a schema, client types) was regenerated rather than edited by hand. ${ciText()}`,
     copy: () =>
-      `Gate: copy. Read every sentence this run added or changed that a person reads (git diff origin/${BASE}...HEAD and untracked files: interface text, validation and error messages, emails, docs, API descriptions)${CONFIG.writingGuide ? ` and judge it against ${CONFIG.writingGuide}` : ''}. Look for what a linter can't: vague or inflated wording, jargon the reader wasn't given, the same thing called two names, an error that doesn't say what to do next, placeholder text left in, and text that sounds machine-written. For each finding give the file and line, the problem and the replacement.`,
-    security: () => `Gate: security. Use the security-check skill on git diff origin/${BASE}...HEAD and the untracked files.`,
+      `Gate: copy. Read every sentence this run added or changed that a person reads (git diff ${DIFF_BASE}...HEAD and untracked files: interface text, validation and error messages, emails, docs, API descriptions)${CONFIG.writingGuide ? ` and judge it against ${CONFIG.writingGuide}` : ''}. Look for what a linter can't: vague or inflated wording, jargon the reader wasn't given, the same thing called two names, an error that doesn't say what to do next, placeholder text left in, and text that sounds machine-written. For each finding give the file and line, the problem and the replacement.`,
+    security: () => `Gate: security. Use the security-check skill on git diff ${DIFF_BASE}...HEAD and the untracked files.`,
     docs: () =>
       `Gate: docs. Check every convention this run set is written in the doc the project keeps it in (${DOCS}), and that the docs describe the code as it is.${(A.decisions || []).length ? ` ${OWNER} made these decisions during the work; search the project's docs and skills for every statement of the rule each one replaced, and report each one now out of date:\n${A.decisions.map((d) => `- ${d}`).join('\n')}\n` : ''} Conventions builders reported:\n${
         result.built
@@ -840,13 +1039,15 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
     ['scale', 'data at scale (paging, bounded queries, indexes, a query per row, a search index used as the authority)'],
     ['access', 'access and tenancy (every role, another account or tenant, auth in each handler)'],
   ]
+  GATE_PROMPTS.review = () =>
+    `Gate: review. One fresh reading for what the readiness, copy and docs gates check separately in the waves flow; name the lens on every finding. 1) Readiness: review the whole feature this run touched (its tasks: ${checked.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}), which is wider than the diff, against ${CONFIG.readiness} through two lenses: ${READINESS_LENSES.map(([, scope]) => scope).join('; and ')}.${GRAPH ? ' Run `graphify affected <file> --depth 1` on each changed file to find the callers a change could break.' : ''} 2) Copy: ${GATE_PROMPTS.copy().replace(/^Gate: copy\. /, '')} 3) Docs: ${GATE_PROMPTS.docs().replace(/^Gate: docs\. /, '')} Every finding needs evidence.`
   const runGates = async (which) => {
     const active = which
       .filter((g) => g !== 'api' || apiTasks.length)
       .filter((g) => g !== 'ui' || (uiTasks.length && SCREENS))
     const light = active.filter((g) => g !== 'readiness')
     const gate = (g) =>
-      run('gate', `${GATE_PROMPTS[g]()} Fix nothing.`, {
+      run(g === 'review' ? 'reviewer' : 'gate', `${GATE_PROMPTS[g]()} Fix nothing.`, {
         label: `gate:${g}`,
         phase: 'Verify',
         schema: GATE,
@@ -860,7 +1061,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
               () =>
                 run(
                   'reviewer',
-                  `Gate: readiness, through the ${scope} lens. Review the whole feature this run touched (its tasks: ${checked.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}), not only the diff, against ${CONFIG.readiness}. Every finding needs evidence. Fix nothing.`,
+                  `Gate: readiness, through the ${scope} lens. Review the whole feature this run touched (its tasks: ${checked.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}), which is wider than the diff, against ${CONFIG.readiness}. Every finding needs evidence. Fix nothing.`,
                   { label: `gate:readiness-${lens}`, phase: 'Verify', schema: GATE },
                 ).then((g) => g && { ...g, gate: `readiness-${lens}` }),
           )
@@ -877,17 +1078,39 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
       { label: `recheck:${g.gate}`, phase: 'Verify', schema: GATE, marks: [g.gate] },
     ).then((r) => r && { ...r, gate: g.gate })
 
-  // Findings grouped by the file they change, so each fixer reads one corner
-  // of the code; groups with no file in common run side by side.
+  // Findings grouped by the task that owns their file, else by folder, and
+  // merged down to at most FIX_GROUPS fixers. Every file is in exactly one
+  // group, so groups never share a file and run side by side. One fixer per
+  // file meant ten fixers each re-reading the same context to change a line
+  // or two.
   const fileOf = (where) => where.split(/[\s:(,]/)[0]
+  const areaOf = (file) => {
+    const owner = tasks.find((t) => owns(t, file))
+    return owner ? `task ${owner.id}` : file.split('/').slice(0, 3).join('/')
+  }
   const fixGroups = (findings) => {
-    const groups = {}
-    for (const f of findings) (groups[fileOf(f.where)] = groups[fileOf(f.where)] || []).push(f)
-    return Object.entries(groups).map(([file, items]) => ({ file, items }))
+    const byArea = {}
+    for (const f of findings) {
+      const file = fileOf(f.where)
+      const key = areaOf(file)
+      byArea[key] = byArea[key] || { files: new Set(), items: [] }
+      byArea[key].files.add(file)
+      byArea[key].items.push(f)
+    }
+    const list = Object.values(byArea).sort((a, b) => b.items.length - a.items.length)
+    while (list.length > FIX_GROUPS) {
+      const smallest = list.pop()
+      const into = list[list.length - 1]
+      smallest.files.forEach((file) => into.files.add(file))
+      into.items.push(...smallest.items)
+    }
+    return list.map((g) => ({ file: [...g.files].join(', '), items: g.items }))
   }
   const runFixers = async (round, findings, extra) => {
     const groups = fixGroups(findings)
-    log(`Fix round ${round}: ${findings.length} findings in ${groups.length} files`)
+    log(
+      `Fix round ${round}: ${findings.length} findings in ${new Set(findings.map((f) => fileOf(f.where))).size} files, ${groups.length} fixers`,
+    )
     return pool(groups, MAX_PARALLEL, (g, i) =>
       run(
         'fixer',
@@ -899,7 +1122,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
   const commitFixes = (label) =>
     run(
       'integrator',
-      `The fix round just finished. Run \`node scripts/loop/checks.mjs --base origin/${BASE}\` once, fix only what fails where the fixes meet, then commit the worktree as ${COMMIT_FORM}${CONFIG.commitStyle === 'conventional' ? ' (usually `fix(scope): subject`)' : ''}${TRAILER}. Return the check script's result.`,
+      `The fix round just finished. Run \`node scripts/loop/checks.mjs --base ${DIFF_BASE}\` once, fix only what fails where the fixes meet, then commit the worktree as ${COMMIT_FORM}${CONFIG.commitStyle === 'conventional' ? ' (usually `fix(scope): subject`)' : ''}${TRAILER}. Return the check script's result.`,
       { label: `integrate:${label}`, phase: 'Fix', schema: GATE },
     )
 
@@ -1003,7 +1226,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
   // --- Approve: merge and check the deployed site, or hand back -------------------
   if (has('approve') && !stopped && allBuilt) {
     phase('Approve')
-    const risk = await control(`node scripts/loop/ship.mjs risk --slug ${SLUG}`, 'risk', 'Approve')
+    const risk = await control(`node scripts/loop/ship.mjs risk --slug ${SLUG} --base ${DIFF_BASE}`, 'risk', 'Approve')
     const reasons = [
       ...(MERGE_MODE ? [] : [`This project's approver never merges (approve.mode is "${(CONFIG.approve && CONFIG.approve.mode) || 'hand-back'}"${GITHUB ? '' : ', and CI is off'}).`]),
       ...(risk.runnerFailed ? [`The risk check didn't run: ${risk.reason}`] : risk.reasons || []),
@@ -1056,7 +1279,7 @@ Screens the run changed: ${uiTasks.map((t) => (t.routes || []).join(', ') || t.t
 } finally {
   // --- Teardown: always, however the run ended ---------------------------------------
   phase('Teardown')
-  result.teardown = await control(`node scripts/loop/run.mjs finish --slug ${SLUG} --run ${RUN_ID}`, 'finish')
+  result.teardown = await control(`node scripts/loop/run.mjs finish --slug ${SLUG} --run ${RUN_ID} --flow ${FLOW}`, 'finish')
   result.stopped = stopped
 }
 

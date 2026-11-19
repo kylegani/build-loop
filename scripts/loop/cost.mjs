@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // The build loop's cost report. Reads a workflow
 // run's agent transcripts and writes what each agent used: turns, tool calls,
-// context read (cache reads plus cache writes plus fresh input) and output.
+// graph queries and searches, context read (cache reads plus cache writes plus
+// fresh input) and output.
 // Writes docs/build-loop/runs/<slug>/cost.md and adds the run to
 // docs/build-loop/costs.json, which `run.mjs start` uses to estimate the next
 // run before it starts.
 //
 //   node scripts/loop/cost.mjs --slug invoices --latest       the newest workflow run
+//   node scripts/loop/cost.mjs --slug invoices --latest --flow owner   records the flow, to compare flows
 //   node scripts/loop/cost.mjs --slug invoices --dir <path>    a given transcript folder
 //   node scripts/loop/cost.mjs --latest --peek                 spend so far, nothing written
 import {
@@ -26,6 +28,7 @@ const arg = (name) => {
   return i === -1 ? undefined : process.argv[i + 1]
 }
 const slug = arg('slug') ?? 'change'
+const flow = arg('flow')
 
 /**
  * Every workflow transcript folder of this project, newest first. A session
@@ -79,6 +82,8 @@ for (const file of readdirSync(dir).filter((f) => /^agent-.*\.jsonl$/.test(f))) 
     model: '',
     turns: 0,
     tools: 0,
+    graph: 0,
+    search: 0,
     context: 0,
     output: 0,
   }
@@ -99,7 +104,13 @@ for (const file of readdirSync(dir).filter((f) => /^agent-.*\.jsonl$/.test(f))) 
       (u.cache_read_input_tokens ?? 0) +
       (u.cache_creation_input_tokens ?? 0)
     a.output += u.output_tokens ?? 0
-    for (const c of e.message.content ?? []) if (c?.type === 'tool_use') a.tools += 1
+    for (const c of e.message.content ?? []) {
+      if (c?.type !== 'tool_use') continue
+      a.tools += 1
+      const command = String(c.input?.command ?? '')
+      if (/(^|[;&|]\s*)graphify (affected|explain|path|query)\b/.test(command)) a.graph += 1
+      else if (c.name === 'Grep' || c.name === 'Glob' || /(^|[;&|]\s*)(grep|rg|find)\b/.test(command)) a.search += 1
+    }
   }
   agents.push(a)
 }
@@ -136,13 +147,13 @@ const report = [
   '',
   `Written by scripts/loop/cost.mjs from ${dir.replace(homedir(), '~')}.`,
   '',
-  `${agents.length} agents, ${totals.turns} turns, ${m(totals.context)} tokens of context read, ${k(totals.output)} written.`,
+  `${flow ? `The ${flow} flow. ` : ''}${agents.length} agents, ${totals.turns} turns, ${m(totals.context)} tokens of context read, ${k(totals.output)} written.`,
   '',
-  '| Agent | Model | Turns | Tool calls | Context read | Written |',
-  '|---|---|---|---|---|---|',
+  '| Agent | Model | Turns | Tool calls | Graph queries | Searches | Context read | Written |',
+  '|---|---|---|---|---|---|---|---|',
   ...agents.map(
     (a) =>
-      `| ${a.label} | ${a.model || '?'} | ${a.turns} | ${a.tools} | ${m(a.context)} | ${k(a.output)} |`,
+      `| ${a.label} | ${a.model || '?'} | ${a.turns} | ${a.tools} | ${a.graph} | ${a.search} | ${m(a.context)} | ${k(a.output)} |`,
   ),
   '',
   '| Role | Agents | Models | Context read | Average per agent |',
@@ -171,7 +182,7 @@ const history = existsSync(COSTS_FILE)
   : { runs: [] }
 const run = basename(dir)
 history.runs = history.runs.filter((r) => r.run !== run)
-history.runs.push({ run, slug, at: new Date().toISOString(), totals, byRole })
+history.runs.push({ run, slug, ...(flow ? { flow } : {}), at: new Date().toISOString(), totals, byRole })
 writeFileSync(COSTS_FILE, JSON.stringify(history, null, 2) + '\n')
 
 console.info(

@@ -4,9 +4,11 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { searchedSymbol } from './graph-nudge.mjs'
 import { invokesForbidden, invokesHeavy, invokesOutward, loopConfig, segments } from './lib/loop-config.mjs'
 
 const GUARD = fileURLToPath(new URL('./guard.mjs', import.meta.url))
+const NUDGE = fileURLToPath(new URL('./graph-nudge.mjs', import.meta.url))
 const config = {
   ...loopConfig(),
   heavyCommands: [...loopConfig().heavyCommands, 'npm run build', 'pnpm test:e2e'],
@@ -88,6 +90,12 @@ describe('the guard hook', () => {
     assert.equal(guard('npx playwright test', 'loop-builder').allowed, false)
     assert.equal(guard('npx playwright test', 'loop-gate').allowed, true)
     assert.equal(guard('node scripts/loop/checks.mjs --base origin/main', 'loop-runner').allowed, true)
+    assert.equal(guard('node scripts/loop/checks.mjs --base origin/main', 'loop-owner').allowed, true)
+  })
+
+  it('keeps graph rebuilds to the roles that may start heavy work', () => {
+    assert.equal(guard('graphify extract . --code-only', 'loop-builder').allowed, false)
+    assert.equal(guard('graphify affected src/x.ts --depth 1', 'loop-builder').allowed, true)
   })
 
   it('lets only the approver push, merge or comment', () => {
@@ -102,8 +110,33 @@ describe('the guard hook', () => {
     assert.match(result.message, /protected branch/)
   })
 
-  it('lets only integrators, fixers and the approver commit', () => {
+  it('lets only owners, integrators, fixers and the approver commit', () => {
     assert.equal(guard('git add -A && git commit -m "feat(x): y"', 'loop-builder').allowed, false)
     assert.equal(guard('git add -A && git commit -m "feat(x): y"', 'loop-integrator').allowed, true)
+    assert.equal(guard('git add -A && git commit -m "feat(x): y"', 'loop-owner').allowed, true)
+  })
+
+  it('never lets an owner push or merge', () => {
+    assert.equal(guard('git push origin loop/x', 'loop-owner').allowed, false)
+  })
+})
+
+describe('the graph nudge', () => {
+  it('reads a search for one code name, and nothing else', () => {
+    assert.equal(searchedSymbol('Grep', { pattern: 'InvoiceService' }), 'InvoiceService')
+    assert.equal(searchedSymbol('Grep', { pattern: '\\bcreateInvoice\\b' }), 'createInvoice')
+    assert.equal(searchedSymbol('Bash', { command: 'rg -n "useCurrentUser" src | head' }), 'useCurrentUser')
+    assert.equal(searchedSymbol('Glob', { pattern: 'src/**/InvoiceList.tsx' }), 'InvoiceList')
+    assert.equal(searchedSymbol('Grep', { pattern: 'TODO|FIXME' }), null)
+    assert.equal(searchedSymbol('Grep', { pattern: 'invoice' }), null)
+    assert.equal(searchedSymbol('Bash', { command: 'ls src' }), null)
+  })
+
+  it('never stops the main session', () => {
+    const r = spawnSync('node', [NUDGE], {
+      input: JSON.stringify({ tool_name: 'Grep', tool_input: { pattern: 'InvoiceService' } }),
+      encoding: 'utf8',
+    })
+    assert.equal(r.status, 0)
   })
 })

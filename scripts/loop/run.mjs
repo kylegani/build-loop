@@ -4,8 +4,10 @@
 // and after each wave. It prints JSON.
 //
 //   worktree  --slug s                     make (or reuse) the run's worktree on
-//                                          <branchPrefix><slug> off origin/<baseBranch>;
-//                                          the lead enters it before starting the workflow
+//                                          <branchPrefix><slug> off origin/<baseBranch>,
+//                                          and build its code graph when graphify is
+//                                          installed; the lead enters it before starting
+//                                          the workflow
 //   start     --slug s --run r [--planned '{"builder":5,"gate":6}']
 //             take the run lock (refused while another run's heartbeat is
 //             fresh), clear a stop, read the settings, what earlier runs of
@@ -15,10 +17,11 @@
 //   save      --slug s --name report.md    write stdin to a file in the run folder
 //   usage                                  what the running run has read so far
 //   stop      [--reason "..."]             ask every agent to wind down
-//   finish    --slug s --run r [--dir d]   kill what the run's agents left running,
+//   finish    --slug s --run r [--flow f] [--dir d]
+//                                          kill what the run's agents left running,
 //                                          release locks, write the cost report
 import { execFileSync, execSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import {
   COSTS_FILE,
@@ -86,6 +89,9 @@ function estimate(planned) {
   return { tokens: Math.round(total), lines }
 }
 
+const GRAPH_ARGS = ['extract', '.', '--code-only', '--no-cluster', '--max-workers', '4']
+const hasGraph = (dir) => existsSync(join(dir, 'graphify-out', 'graph.json'))
+
 const git = (args, cwd = ROOT) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
@@ -136,6 +142,14 @@ if (command === 'worktree') {
       mkdirSync(dirname(join(path, file)), { recursive: true })
       copyFileSync(join(MAIN_ROOT, file), join(path, file))
     }
+  // Large untracked folders (seed data, fixtures) are linked to the main
+  // checkout's copy rather than copied: without them a fresh worktree can't
+  // seed its test database, and so has nobody to sign in as.
+  for (const dir of config.worktree.linkPaths ?? [])
+    if (existsSync(join(MAIN_ROOT, dir)) && !existsSync(join(path, dir))) {
+      mkdirSync(dirname(join(path, dir)), { recursive: true })
+      symlinkSync(join(MAIN_ROOT, dir), join(path, dir), 'dir')
+    }
   if (config.worktree.install) {
     try {
       execSync(config.worktree.install, { cwd: path, stdio: 'pipe' })
@@ -146,10 +160,23 @@ if (command === 'worktree') {
       })
     }
   }
+  // The code graph builders read in their prepared reading (context.mjs). A
+  // run without it still works, so a missing graphify or a failed build is
+  // reported and never stops the run.
+  let graph = config.graph !== false && hasGraph(path)
+  if (config.graph !== false && !graph) {
+    try {
+      execFileSync('graphify', GRAPH_ARGS, { cwd: path, stdio: 'pipe', timeout: 300_000 })
+      graph = hasGraph(path)
+    } catch {
+      graph = false
+    }
+  }
   out({
     ok: true,
     path,
     branch,
+    graph,
     next: 'Enter it (EnterWorktree with this path), then run the workflow by scriptPath from there.',
   })
 }
@@ -157,7 +184,7 @@ if (command === 'worktree') {
 if (command === 'start') {
   // The loop's own scripts must parse: a broken edit stops a run here, not at
   // teardown.
-  for (const file of ['run.mjs', 'guard.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs']) {
+  for (const file of ['run.mjs', 'guard.mjs', 'graph-nudge.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs']) {
     try {
       execFileSync('node', ['--check', join(ROOT, 'scripts/loop', file)], { stdio: 'pipe' })
     } catch (error) {
@@ -216,6 +243,13 @@ if (command === 'start') {
     pendingTasks:
       JSON.stringify(state.pendingTasks ?? []).length <= 4000 ? (state.pendingTasks ?? []) : [],
     pendingTaskIds: (state.pendingTasks ?? []).map((t) => t.id),
+    // Every planned task the state knows is unfinished, whatever the pending
+    // list carried. The workflow won't verify or approve while any of these
+    // is unbuilt.
+    unfinishedTaskIds: Object.entries(state.tasks)
+      .filter(([id, t]) => t.status !== 'done' && !id.startsWith('follow-'))
+      .map(([id]) => id),
+    graph: config.graph !== false && hasGraph(ROOT),
     lessons: lessons(),
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
   })
@@ -309,7 +343,13 @@ if (command === 'finish') {
     cost = JSON.parse(
       execFileSync(
         'node',
-        [join(ROOT, 'scripts/loop/cost.mjs'), '--slug', slug, ...(opt('dir') ? ['--dir', opt('dir')] : ['--latest'])],
+        [
+          join(ROOT, 'scripts/loop/cost.mjs'),
+          '--slug',
+          slug,
+          ...(opt('flow') ? ['--flow', opt('flow')] : []),
+          ...(opt('dir') ? ['--dir', opt('dir')] : ['--latest']),
+        ],
         { encoding: 'utf8' },
       ),
     )

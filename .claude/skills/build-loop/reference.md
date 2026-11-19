@@ -3,7 +3,7 @@
 ## The stages
 
 ```
-Preflight -> Spec -> Research -> Build waves -> Checks -> CI -> Gates -> one Fix round
+Preflight -> Spec -> Research -> Build (waves, or owners) -> Checks -> CI -> Gates -> one Fix round
    -> Document -> Approve (merge and check, or hand back) -> Teardown -> Retro
 Audit (on its own): the whole repo against the readiness standard -> a task graph for the next run
 ```
@@ -11,19 +11,34 @@ Audit (on its own): the whole repo against the readiness standard -> a task grap
 | Stage | What happens | Agent type |
 | --- | --- | --- |
 | Preflight | Refuses to run outside the run's own worktree. Takes the run lock, reads the settings, earlier state and the newest 20 lessons, and estimates the cost from earlier runs. | `loop-runner` |
-| Spec | The goal becomes decisions and a task graph. Each task owns its files, names its areas, asks a research question for anything new, answers the readiness standard, and tags its acceptance statements. | `loop-spec` |
+| Spec | The goal becomes decisions and a task graph, saved as `tasks.json` beside the spec. Each task owns its files, names its areas, asks a research question for anything new, answers the readiness standard, and tags its acceptance statements. | `loop-spec` |
 | Research | One write-up per question, from one kind of source: design-reference tools or real products for design, official documentation for the installed version for framework conventions, web search with sources for industry practice, the vendor's own API docs for vendor behaviour. Builders read only the decision. | `loop-researcher` |
 | Preview | A new screen or redesign is built alone, shot at every width and theme, reviewed, and fixed before anything builds on it. | `loop-builder`, `loop-gate`, `loop-fixer` |
-| Build | Waves of tasks whose dependencies are done and whose files don't overlap, two at a time. Each builder starts from `scripts/loop/context.mjs`: the stack and versions, and only the doc sections its areas need. A builder designs its own screen with `screen-design`. | `loop-builder` |
-| Integrate | After each wave: the check script, fixes where tasks meet, and one commit. | `loop-integrator` |
+| Build | In the waves flow: waves of tasks whose dependencies are done and whose files don't overlap, two at a time. In the owner flow: one owner per task, in dependency order within each group of connected tasks, then a fresh review of the group. Each agent starts from `scripts/loop/context.mjs`: the stack and versions, only the doc sections its areas need, and what uses its files. It designs its own screen with `screen-design`. | `loop-builder` or `loop-owner`, `loop-reviewer` |
+| Integrate | Waves flow only, after each wave: the check script, fixes where tasks meet, and one commit. Owners commit their own tasks. | `loop-integrator` |
 | Checks | `scripts/loop/checks.mjs` runs the project's own checks, copied from CI. A failure goes straight to a fixer with the error text. | `loop-runner` |
 | CI | With GitHub: the branch is pushed, a pull request opened, and its checks read. Without it the stage is skipped and the tests gate runs the tests. | `loop-runner` |
-| Gates | Only what needs judgement: tests (every acceptance statement traced), ui, api, copy, security, docs, and two readiness reviewers. Gates fix nothing. | `loop-gate`, `loop-reviewer` |
-| Fix | One round: fixers grouped by file, then the checks, CI and a recheck of only what failed. What still fails goes to the lead. | `loop-fixer` |
+| Gates | Only what needs judgement: tests (every acceptance statement traced), ui, api, copy, security, docs, and two readiness reviewers. The owner flow runs tests, security, ui, api and one review gate that covers readiness, copy and docs. Gates fix nothing. | `loop-gate`, `loop-reviewer` |
+| Fix | One round: at most `maxFixers` fixers (one in the owner flow), with findings grouped by the task that owns their file, else by folder. Then the checks, CI and a recheck of only what failed. What still fails goes to the lead. | `loop-fixer` |
 | Document | Conventions recorded, the run report written and committed. | `loop-integrator` |
 | Approve | Merges and checks the result, or hands back (below). | `loop-approver` |
 | Teardown | Always runs. Kills heavy processes its own agents left, releases the locks, writes the cost report. | `loop-runner` |
 | Retro | Lessons, and every proposed change to the loop as a check: a dry-run case, a guard rule, a script check or a setting. | `loop-retro` |
+
+## The two flows
+
+`args.flow`, or the `flow` setting, picks how the Build, Verify and Fix stages work. Spec, Research, Document, Approve and Retro are the same in both.
+
+- **waves** (the default): a builder per task that can't run the heavy checks, an integrator per wave that runs them and commits, seven gates, and up to `maxFixers` fixers.
+- **owner**: tasks are grouped by their dependencies. Each task gets one owner, in dependency order within its group. The owner writes the task's tests first, runs the builder checks, the check script and the end-to-end suites the task touches itself (one heavy process at a time), and commits the task. After a group's last owner, the loop starts a fresh reviewer that never saw the owners' reasoning, and one fixer takes what it found. The loop starts that reviewer rather than the owner, because an agent inside a workflow can't start a subagent of its own. Verify runs the tests, security, UI and API gates and one review gate that covers readiness, copy and docs; one fixer takes every finding. A task an owner left partial gets a second pass, and what depends on it waits for it.
+
+Across eight changes the waves flow read 1,246M tokens: 47% building, 17% fixing and 14% gates. The owner flow goes after the fixing, gate and relay share. Compare the two on your own changes by tokens per merged change, CI passing first time, hand-backs and wall-clock time (`cost.md` names the flow and `costs.json` records it), and set the winner as `flow`.
+
+## The code graph
+
+When graphify is on the PATH and `graph` isn't false, the worktree command builds a code-only graph of the run's branch in `graphify-out/` (local, tree-sitter, no tokens; about 40 seconds on a large repo). `context.mjs` rebuilds it when it is older than the branch's last commit, never beside a heavy process, and adds "How your files connect" (what uses each owned file and what it imports) to every prepared reading. The shared prompt tells agents to ask the graph (`graphify affected`, `explain`, `path`) before searching wide, and reviewers to run `affected` on each changed file to find the callers a change could break.
+
+A prompt alone didn't change the habit: one run made 0 graph queries against 88 grep, rg and find commands. So `scripts/loop/graph-nudge.mjs`, a hook on the agents that search code, stops an agent's first search for a name that reads like code and points it at the graph, once per name and at most three times per agent. The same search run again goes through. `cost.md` counts each agent's graph queries and searches, so you can see whether it works. Only heavy roles may rebuild the graph.
 
 ## When the approver merges
 
@@ -43,7 +58,7 @@ Each role runs on the model its work needs (`models` in the settings):
 | --- | --- |
 | Haiku | the runner, which only relays a script's output |
 | Sonnet | integrators, the retro, builders of tasks with no screen, access, API or risky path, research from official or vendor docs, the tests, api, copy and docs gates |
-| Opus | the spec, readiness and audit reviewers, the UI and security gates, design previews and design research, fixers, the approver, and any builder whose task has a screen, a design risk, auth, the API or a risky path |
+| Opus | owners, the spec, readiness and audit reviewers, the review gate, the UI and security gates, design previews and design research, fixers, the approver, and any builder whose task has a screen, a design risk, auth, the API or a risky path |
 
 A builder that returns nothing or stops part way is retried on the strong model. `cost.md` records each agent's model, so the retro can compare first-pass gate failures by model. `args.model` forces one model for every agent.
 
@@ -54,8 +69,8 @@ Rules live in the agent types and the guard hook (`scripts/loop/guard.mjs`), whi
 | Role | May run |
 | --- | --- |
 | builder, researcher, spec, reviewer, retro | reading, writing their own files, and the per-file builder checks |
-| gate, integrator, fixer, runner | servers, e2e and screenshot runs, builds and the check script, one at a time under the machine's heavy lock |
-| integrator, fixer, approver | `git commit` |
+| owner, gate, integrator, fixer, runner | servers, e2e and screenshot runs, builds and the check script, one at a time under the machine's heavy lock |
+| owner, integrator, fixer, approver | `git commit` |
 | approver | pushing, merging, reverting, pull request comments |
 | nobody in the loop | protected branches, force pushes, `git stash`, `git reset --hard`, `git clean`, and every command in `forbiddenCommands` |
 
@@ -66,8 +81,11 @@ Rules live in the agent types and the guard hook (`scripts/loop/guard.mjs`), whi
 - **One heavy process at a time.** The check script and screenshots take the heavy lock. A project can take it in its own e2e runner too (see the README).
 - **A stop switch.** `node scripts/loop/run.mjs stop`; the guard then refuses every subagent's next command.
 - **No polling.** The guard refuses sleep loops; the scripts wait in the foreground in pieces under 10 minutes.
-- **Budget.** `budgetTokens` read per run. Over it, the build pauses after a wave and fix rounds stop; the same slug resumes.
-- **Resume.** A commit after each wave and `docs/build-loop/runs/<slug>/state.json`.
+- **Budget.** `budgetTokens` read per run. Over it, the build pauses after a wave (or a pass of owners) and fix rounds stop; the same slug resumes.
+- **Resume.** A commit after each wave or task, `docs/build-loop/runs/<slug>/state.json`, and the spec's `tasks.json`, which a run with no spec stage loads. A run split as `["spec", "research"]` and then the rest builds the same task graph.
+- **No gates on unfinished work.** Verify and approve wait while the state lists a planned task that isn't built, even one this run never loaded. Gates over part of a change read as much as over all of it, and their verdict is about the wrong thing.
+- **Verifying after the fact.** `args.base` moves every diff, the check script and the risk check off the base branch, so work already merged can be verified against the commit before it.
+- **Soft caps by label.** A label's own cap in `softCaps` (`"gate:ui"`) wins over its role's: the UI gate spends most of its tokens on screenshots.
 
 ## Files a run writes
 
@@ -77,6 +95,7 @@ docs/build-loop/
   lessons.md              one line per lesson, newest last
   costs.json              every run's cost by role, for the next estimate
   research/<slug>/        one write-up per research question
-  runs/<slug>/            spec.md, state.json, report.md, cost.md, handback.md
+  runs/<slug>/            spec.md, tasks.json, state.json, report.md, cost.md, handback.md
 .loop/                    locks, the stop switch, screenshots, prepared reading (not committed)
+graphify-out/             the code graph of the branch (not committed)
 ```

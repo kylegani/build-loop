@@ -133,6 +133,7 @@ console.info(
       envFiles,
       alreadyConfigured: has('.claude/workflows/loop.config.json'),
       skills: list('.claude/skills'),
+      graphifyInstalled: which('graphify'),
     },
     null,
     2,

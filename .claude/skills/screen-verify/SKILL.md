@@ -15,7 +15,7 @@ Roles are the keys of `screens.roles` in `.claude/workflows/loop.config.json`. T
 
 It prints the PNG paths and its problems: a page that answers with an error status, logs a browser error or scrolls sideways. Each problem is a finding.
 
-A screenshot shows the first screenful. When what you need to judge sits lower, say so rather than guessing.
+A screenshot shows the first screenful. When what you need to judge sits lower, pass `--scroll-to "<text>"` to scroll the first element showing that text into view before each shot; a screen without it is reported as a problem. If nothing on the screen names what you need, say so rather than guessing.
 
 If the script says it can't shoot (no Playwright, no server), report that as the gate's result and judge what you can from the code. Never install anything to make it work.
 

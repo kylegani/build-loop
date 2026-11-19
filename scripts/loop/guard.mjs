@@ -8,11 +8,11 @@
 //   - no subagent polls with a sleep loop;
 //   - no loop agent touches a protected branch or runs anything on the
 //     forbidden list;
-//   - only gates, integrators, fixers, the approver and the runner (which
-//     runs the loop's own check scripts) start heavy processes (servers,
-//     browsers, builds, test runs);
+//   - only owners, gates, integrators, fixers, the approver and the runner
+//     (which runs the loop's own check scripts) start heavy processes
+//     (servers, browsers, builds, test runs);
 //   - only the approver pushes, merges, reverts or comments;
-//   - only integrators, fixers and the approver commit.
+//   - only owners, integrators, fixers and the approver commit.
 //
 // The main session (no agent_id) is never blocked: the person and the lead
 // stay in control. Exit 2 with a message is how a hook refuses a tool call.
@@ -32,13 +32,14 @@ import {
 } from './lib/loop-config.mjs'
 
 const HEAVY_ROLES = new Set([
+  'loop-owner',
   'loop-gate',
   'loop-integrator',
   'loop-fixer',
   'loop-approver',
   'loop-runner',
 ])
-const COMMIT_ROLES = new Set(['loop-integrator', 'loop-fixer', 'loop-approver'])
+const COMMIT_ROLES = new Set(['loop-owner', 'loop-integrator', 'loop-fixer', 'loop-approver'])
 
 let input = ''
 for await (const chunk of process.stdin) input += chunk

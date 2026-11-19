@@ -4,8 +4,8 @@
 //   node install.mjs /path/to/your/repo [--force]
 //
 // Copies the skills, agent types, workflow and scripts, adds the guard hook to
-// the repo's .claude/settings.json, and adds .loop/ and .claude/worktrees/ to
-// its .gitignore. It never overwrites a file that already exists unless
+// the repo's .claude/settings.json, and adds .loop/, .claude/worktrees/ and
+// graphify-out/ to its .gitignore. It never overwrites a file that already exists unless
 // --force is given, and lists what it skipped. It writes no settings for the
 // project: open Claude Code in the repo and ask it to set up the build loop.
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
@@ -66,7 +66,7 @@ if (!wired) {
 
 const ignorePath = join(target, '.gitignore')
 const ignore = existsSync(ignorePath) ? readFileSync(ignorePath, 'utf8') : ''
-const missing = ['.loop/', '.claude/worktrees/'].filter(
+const missing = ['.loop/', '.claude/worktrees/', 'graphify-out/'].filter(
   (line) => !ignore.split('\n').some((l) => l.trim() === line || l.trim() === line.replace(/\/$/, '')),
 )
 if (missing.length)

@@ -4,7 +4,8 @@
 // must write for, the doc sections its areas need (`reading` in the
 // settings), any extra sections the spec named, the decision of its research
 // write-ups (never the sources), the readiness standard, the newest lessons,
-// and the files it owns with their sizes. A builder's tokens are mostly
+// the files it owns with their sizes, and, when the code graph is on, what
+// uses each of those files and what each imports. A builder's tokens are mostly
 // context re-read on each turn, so a short start is the biggest saving there is.
 //
 //   node scripts/loop/context.mjs --task invoice-list --areas ui,data \
@@ -15,9 +16,10 @@
 // A section is "path#Heading": the heading whose text starts with "Heading",
 // running to the next heading of the same or a higher level. A path with no
 // "#" is the whole file. Prints the path it wrote and its size in words.
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { LESSONS_FILE, LOOP_DIR, ROOT, loopConfig } from './lib/loop-config.mjs'
+import { HEAVY_LOCK, LESSONS_FILE, LOOP_DIR, ROOT, alive, loopConfig } from './lib/loop-config.mjs'
 
 const arg = (name) => {
   const i = process.argv.indexOf(`--${name}`)
@@ -86,6 +88,85 @@ const lessons = existsSync(LESSONS_FILE)
       .slice(-20)
   : []
 
+// The code graph (graphify, code only, built locally with tree-sitter). It
+// tells a builder what its files touch and what touches them, which is most of
+// what builders spent their turns searching for. A rebuild takes about 40
+// seconds on a large repo, so it runs only when the graph is older than the
+// branch's last commit, never beside a heavy process, and never twice at once.
+const GRAPH = join(ROOT, 'graphify-out', 'graph.json')
+const GRAPH_BUSY = join(LOOP_DIR, 'graph-refresh.lock')
+
+function graphify(args, timeout = 60_000) {
+  try {
+    return execFileSync('graphify', args, {
+      cwd: ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout,
+    })
+  } catch {
+    return null
+  }
+}
+
+function heavyRunning() {
+  try {
+    return alive(JSON.parse(readFileSync(HEAVY_LOCK, 'utf8')).pid)
+  } catch {
+    return false
+  }
+}
+
+function refreshGraph() {
+  let committed = 0
+  try {
+    committed = Number(execFileSync('git', ['log', '-1', '--format=%ct'], { cwd: ROOT, encoding: 'utf8' }).trim()) * 1000
+  } catch {
+    return
+  }
+  const built = existsSync(GRAPH) ? statSync(GRAPH).mtimeMs : 0
+  if (built >= committed || heavyRunning()) return
+  if (existsSync(GRAPH_BUSY) && Date.now() - statSync(GRAPH_BUSY).mtimeMs < 10 * 60_000) return
+  mkdirSync(LOOP_DIR, { recursive: true })
+  writeFileSync(GRAPH_BUSY, String(process.pid))
+  try {
+    graphify(['extract', '.', '--code-only', '--no-cluster', '--max-workers', '4'], 300_000)
+  } finally {
+    rmSync(GRAPH_BUSY, { force: true })
+  }
+}
+
+const linked = (output, pick) => [...new Set((output ?? '').split('\n').map(pick).filter(Boolean))]
+
+function connections(path) {
+  const users = linked(graphify(['affected', path, '--depth', '1']), (line) => {
+    const m = line.match(/^- .+ \[[\w_]+\] (\S+?):L\d+$/)
+    return m && m[1] !== path ? m[1] : null
+  })
+  const imports = linked(graphify(['explain', path, '--all']), (line) => {
+    const m = line.match(/^\s+--> (.+?) \[(imports_from|imports)\]/)
+    return m ? m[1] : null
+  })
+  if (!users.length && !imports.length) return []
+  const cap = (items) =>
+    items.length > 15 ? `${items.slice(0, 15).join(', ')} and ${items.length - 15} more` : items.join(', ')
+  return [
+    `### ${path}`,
+    '',
+    ...(users.length ? [`- Used by (${users.length}): ${cap(users)}`] : []),
+    ...(imports.length ? [`- Imports: ${cap(imports)}`] : []),
+    '',
+  ]
+}
+
+const owned = list(arg('files')).filter((path) => {
+  const full = join(ROOT, path)
+  return existsSync(full) && statSync(full).isFile()
+})
+const graphOn = config.graph !== false && owned.length > 0 && graphify(['--version'], 10_000) !== null
+if (graphOn) refreshGraph()
+const graphed = graphOn && existsSync(GRAPH) ? owned.flatMap(connections) : []
+
 const sizes = list(arg('files')).flatMap((path) => {
   const full = join(ROOT, path)
   if (!existsSync(full)) return [`- ${path} (new)`]
@@ -107,6 +188,15 @@ const parts = [
   '',
   ...sizes,
   '',
+  ...(graphed.length
+    ? [
+        '## How your files connect',
+        '',
+        'From the code graph of this branch. Check what uses a file before changing what it exports. Ask the graph before searching wide: `graphify affected <file or Symbol> --depth 1` (what depends on it), `graphify explain <Symbol>` (its connections), `graphify path "A" "B"`. It is code only and lags your own uncommitted edits.',
+        '',
+        ...graphed,
+      ]
+    : []),
   ...(stack.summary || dependencies.length
     ? [
         '## The stack',

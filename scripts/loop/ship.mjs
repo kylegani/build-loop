@@ -6,8 +6,8 @@
 //
 //   pr       --slug s [--title t]   push the run's branch and open (or reuse) its pull request
 //   ci       --slug s               the pull request's checks: pending, pass or fail
-//   matrix   --projects '["a"]'     which of these test suites CI never runs (ci.workflowFile)
-//   risk     --slug s               reasons the change must go to the owner, from the diff alone
+//   matrix   --projects '["a"]'     which of these test suites CI never runs (ci.planCommand, else ci.workflowFile)
+//   risk     --slug s [--base ref]  reasons the change must go to the owner, from the diff alone
 //   merge    --slug s               merge the open pull request                      (approver)
 //   deploy   --sha x                the deploy run for a merge commit (approve.deployWorkflow)
 //   version  --sha x                whether the deployed site serves that commit (approve.versionCheck)
@@ -120,7 +120,21 @@ if (command === 'ci') {
 
 if (command === 'matrix') {
   const wanted = JSON.parse(opt('projects') ?? '[]')
-  const { workflowFile, projectPattern } = config.ci
+  const { workflowFile, projectPattern, planCommand } = config.ci
+  // When CI works out its test matrix with a script, the workflow file names
+  // only part of it, so ask CI's own plan.
+  if (planCommand) {
+    const plan = spawnSync(planCommand, { cwd: ROOT, shell: true, encoding: 'utf8' })
+    if (plan.status !== 0) fail(`ci.planCommand failed: ${(plan.stderr || '').slice(-500)}`)
+    let names
+    try {
+      names = JSON.parse(plan.stdout)
+    } catch {
+      names = plan.stdout.split('\n')
+    }
+    const inCi = new Set(names.map((n) => String(n).trim()).filter(Boolean))
+    out({ ok: true, missing: wanted.filter((p) => !inCi.has(p)) })
+  }
   if (!workflowFile || !projectPattern || !existsSync(join(ROOT, workflowFile)))
     out({ ok: true, missing: [], note: 'ci.workflowFile or ci.projectPattern is not set.' })
   const text = readFileSync(join(ROOT, workflowFile), 'utf8')
@@ -130,7 +144,9 @@ if (command === 'matrix') {
 
 if (command === 'risk') {
   if (!slug) fail('Pass --slug.')
-  const files = sh('git', ['diff', '--name-only', `origin/${BASE}...HEAD`]).stdout.split('\n').filter(Boolean)
+  const files = sh('git', ['diff', '--name-only', `${opt('base') ?? `origin/${BASE}`}...HEAD`])
+    .stdout.split('\n')
+    .filter(Boolean)
   const reasons = []
   // Docs and tests change no behaviour, so they never send a change back on their own.
   const code = files.filter(

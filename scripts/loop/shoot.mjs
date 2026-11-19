@@ -5,14 +5,20 @@
 //
 //   node scripts/loop/shoot.mjs --routes "/settings as admin,/ as anonymous"
 //
+// --scroll-to "<text>" scrolls the first element showing that text into view
+// before each shot, for what sits below the first screenful (many apps scroll
+// inside their own frame, so a full-page shot can't reach it):
+//
+//   node scripts/loop/shoot.mjs --scroll-to "Billing address" --routes "/settings as admin"
+//
 // Roles are the keys of screens.roles; each maps to a Playwright storage
 // state file (a saved session) or null for signed out. When nothing answers at
 // screens.baseUrl and screens.start is set, it starts the server, waits for
 // it, and stops it after.
 //
 // When screens.command is set, that command is run instead, with LOOP_SHOTS
-// (the routes as JSON) and LOOP_SHOTS_OUT (the folder) in its environment; it
-// must write report.json there in the shape below.
+// (the routes as JSON), LOOP_SHOTS_OUT (the folder) and LOOP_SHOTS_SCROLL_TO
+// in its environment; it must write report.json there in the shape below.
 //
 // Prints { ok, out, shots: [file], problems: [text] }: a page that answers
 // with an error status, logs a browser error or scrolls sideways is a
@@ -65,6 +71,7 @@ if (unknown.length)
     reason: `Unknown roles: ${[...new Set(unknown.map((r) => r.role))].join(', ')}. Known: ${Object.keys(roles).join(', ')}.`,
   })
 
+const scrollTo = arg('scroll-to') ?? ''
 const dir = arg('out') ?? join(LOOP_DIR, 'shots')
 rmSync(dir, { recursive: true, force: true })
 mkdirSync(dir, { recursive: true })
@@ -124,6 +131,14 @@ async function builtIn() {
           } catch (error) {
             errors.push(String(error.message).slice(0, 300))
           }
+          if (scrollTo) {
+            const target = page.getByText(scrollTo).first()
+            const found = await target
+              .scrollIntoViewIfNeeded({ timeout: 5000 })
+              .then(() => true)
+              .catch(() => false)
+            if (!found) errors.push(`Nothing on the screen shows "${scrollTo}" to scroll to.`)
+          }
           const sidewaysScroll = await page
             .evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1)
             .catch(() => false)
@@ -148,7 +163,7 @@ try {
       shell: true,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, LOOP_SHOTS: JSON.stringify(routes), LOOP_SHOTS_OUT: dir },
+      env: { ...process.env, LOOP_SHOTS: JSON.stringify(routes), LOOP_SHOTS_OUT: dir, LOOP_SHOTS_SCROLL_TO: scrollTo },
     })
     if (!existsSync(join(dir, 'report.json')))
       out({ ok: false, reason: `No screenshots were taken. The command said:\n${`${r.stdout}${r.stderr}`.slice(-2000)}` })
@@ -169,6 +184,7 @@ try {
 }
 
 const report = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'))
+if (!report.length) out({ ok: false, reason: 'No screenshots were taken: report.json is empty.' })
 const problems = report.flatMap((s) => [
   ...(s.status && s.status >= 400 ? [`${s.role} ${s.path} answered ${s.status}`] : []),
   ...(s.sidewaysScroll ? [`${s.role} ${s.path} scrolls sideways at ${s.width}px (${s.theme})`] : []),
