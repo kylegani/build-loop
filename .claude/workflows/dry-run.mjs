@@ -140,6 +140,7 @@ function stubs(behaviour = {}) {
     }
     if (l.startsWith('research:'))
       return { doc: `docs/build-loop/research/x/${l.slice(9)}.md`, decision: 'd', sources: ['https://example.com/docs (v1)'] }
+    if (behaviour.silentGate === l) return null
     if (behaviour.gates?.[l]) return { gate: l, summary: 's', ...behaviour.gates[l] }
     if (l.startsWith('gate:') || l.startsWith('preview:') || l.startsWith('audit:')) {
       const fails = behaviour.failGate === l || behaviour.stuckGate === l
@@ -1093,6 +1094,21 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   const carried = { file: 'tests/login.spec.ts', change: 'The e2e test run fails in CI on the second code', from: 'gate tests', finding: true }
   const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { start: { ...START, done: ['a'], openFollowUps: [carried] } })
   check('a finding carried from an earlier run becomes a task even when it mentions a test run', r.calls.includes('build:follow-1'))
+}
+
+{
+  // A gate agent that returned nothing was filtered out of result.gates, so a
+  // run could hand over with a gate that never judged anything missing.
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { silentGate: 'gate:tests' })
+  const tests = (r.out.gates || []).find((g) => g.gate === 'tests')
+  check(
+    'a gate agent that returns nothing counts as a failed gate with that reason, and sends no fixer',
+    Boolean(tests) &&
+      tests.pass === false &&
+      /returned nothing/.test(tests.summary) &&
+      !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) &&
+      /Gate tests fails: .*returned nothing/.test(handback(r)),
+  )
 }
 
 // --- Decisions before building -------------------------------------------------------

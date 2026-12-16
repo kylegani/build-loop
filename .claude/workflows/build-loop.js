@@ -642,7 +642,7 @@ const judge = (g) => {
   const findings = g.findings || []
   const uncovered = g.uncovered || []
   for (const f of findings.filter((x) => !serious(x))) keepMinor(`${g.gate}: ${f.where}: ${f.problem} Fix: ${f.fix}`)
-  const pass = !findings.some(serious) && !uncovered.length
+  const pass = !g.noResult && !findings.some(serious) && !uncovered.length
   if (pass && g.pass === false && !findings.length) keepMinor(`${g.gate}: said it failed with no blocker, major or untested statement: ${g.summary}`)
   return { ...g, findings, uncovered, agentPass: g.pass, pass }
 }
@@ -1320,13 +1320,26 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       .filter((g) => g !== 'api' || apiTasks.length)
       .filter((g) => g !== 'ui' || (uiTasks.length && SCREENS))
     const light = active.filter((g) => g !== 'readiness')
+    // A gate agent that returns nothing, or fails, counts as a failed gate
+    // with that reason. It used to drop out of result.gates, so the run could
+    // hand over as if the gate had never been asked.
+    const noResult = (name, why) => ({
+      gate: name,
+      pass: false,
+      noResult: true,
+      summary: `The ${name} gate agent returned nothing${why ? ` (${why})` : ''}, so this gate judged nothing.`,
+      findings: [],
+    })
     const gate = (g) =>
       run(g === 'review' ? 'reviewer' : 'gate', `${GATE_PROMPTS[g]()} Fix nothing.`, {
         label: `gate:${g}`,
         phase: 'Verify',
         schema: GATE,
         marks: [g],
-      }).then((r) => r && { ...r, gate: g })
+      }).then(
+        (r) => (r ? { ...r, gate: g } : noResult(g)),
+        (e) => noResult(g, (e && e.message) || String(e)),
+      )
     const items = [
       ...light.map((g) => () => gate(g)),
       ...(active.includes('readiness')
@@ -1337,7 +1350,10 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
                   'reviewer',
                   `Gate: readiness, through the ${scope} lens. Review the whole feature this run touched (its tasks: ${checked.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}), which is wider than the diff, against ${CONFIG.readiness}. Every finding needs evidence. Fix nothing.`,
                   { label: `gate:readiness-${lens}`, phase: 'Verify', schema: GATE },
-                ).then((g) => g && { ...g, gate: `readiness-${lens}` }),
+                ).then(
+                  (g) => (g ? { ...g, gate: `readiness-${lens}` } : noResult(`readiness-${lens}`)),
+                  (e) => noResult(`readiness-${lens}`, (e && e.message) || String(e)),
+                ),
           )
         : []),
     ]
@@ -1598,7 +1614,11 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
               fix: 'Make the check pass without changing what it checks.',
             }))
           : []
-      let failing = result.gates.filter(failed)
+      // A gate with no result has nothing a fixer can act on: it stays failed
+      // and goes to the hand-back.
+      const silent = result.gates.filter((g) => g.noResult)
+      if (silent.length) log(`No result from ${silent.map((g) => g.gate).join(', ')}: counted as failed, with nothing to fix.`)
+      let failing = result.gates.filter((g) => failed(g) && !g.noResult)
       let lastFixed = null
       while ((failing.length || checkFindings().length) && result.fixRounds < MAX_FIX && !stopped) {
         // A second round only when the first fixed something.
@@ -1673,7 +1693,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
         lastFixed = fixed
         log(`Fix round ${round}: ${fixed} of ${items.length} findings fixed.`)
         result.gates = result.gates.map((g) => again.find((a) => a.gate === g.gate) || g)
-        failing = result.gates.filter(failed)
+        failing = result.gates.filter((g) => failed(g) && !g.noResult)
       }
       if (failing.length || checkFindings().length)
         log(
