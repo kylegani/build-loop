@@ -54,6 +54,7 @@ const finding = { severity: 'major', where: 'src/x.ts:4', problem: 'p', evidence
 function stubs(behaviour = {}) {
   const state = { running: 0, peak: 0, calls: [], logs: [], prompts: {}, models: {} }
   let checksRun = 0
+  let ciRun = 0
   const garbled = new Set()
   const agent = async (prompt, opts) => {
     state.running += 1
@@ -91,8 +92,16 @@ function stubs(behaviour = {}) {
           : { ok: true, failures: [], passed: ['typecheck'], skipped: [] },
       )
     }
-    if (/^control:.*-pr$/.test(l)) return stdout({ ok: true, url: 'https://github.com/x/pull/1', number: 1 })
-    if (/^control:.*-ci-\d+$/.test(l)) return stdout({ ok: true, state: behaviour.ci ?? 'pass', failing: [] })
+    if (/^control:.*-pr$/.test(l))
+      return stdout(
+        behaviour.prFails && (!behaviour.prFailsOn || `control:${behaviour.prFailsOn}` === l)
+          ? { ok: false, reason: behaviour.prFails }
+          : { ok: true, url: 'https://github.com/x/pull/1', number: 1, sha: 'c1' },
+      )
+    if (/^control:.*-ci-\d+$/.test(l)) {
+      ciRun += 1
+      return stdout({ ok: true, state: behaviour.ci ?? 'pass', failing: [], sha: behaviour.ciSha ? behaviour.ciSha(ciRun) : 'c1' })
+    }
     if (l === 'control:matrix') return stdout({ ok: true, missing: behaviour.missing ?? [] })
     if (l === 'control:risk') return stdout({ ok: true, reasons: behaviour.risk ?? [] })
     if (l.startsWith('recheck:'))
@@ -222,8 +231,45 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
 {
   const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { ci: 'pending' })
   check(
-    'CI is waited on in pieces, then the gates read what finished',
-    r.calls.filter((c) => /^control:verify-ci-\d+$/.test(c)).length === 9 && r.logs.some((m) => m.startsWith('CI still running')),
+    'CI is waited on in pieces, and the gates never start without its result',
+    r.calls.filter((c) => /^control:verify-ci-\d+$/.test(c)).length === 9 &&
+      r.logs.some((m) => /Verify stopped before the gates: CI had no result/.test(m)) &&
+      !r.calls.some((c) => c.startsWith('gate:')),
+  )
+}
+{
+  // ship.mjs refused every push while the state file was uncommitted, the run
+  // carried on with CI as "error", and the tests gate reported that CI never ran
+  // (Minerva, first slice, all four passes).
+  const r = await runLoop(
+    { goal: 'g', stages: ALL, tasks: [task('a')] },
+    { prFails: 'The worktree has uncommitted changes; the integrator commits before a push' },
+  )
+  check(
+    'a push that fails stops Verify with its reason, and no gate starts',
+    !r.calls.some((c) => c.startsWith('gate:') || c.startsWith('fix:')) &&
+      r.logs.some((m) => /Verify stopped before the gates: .*uncommitted changes/.test(m)) &&
+      /uncommitted changes/.test(r.out.verifyStopped || ''),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { failGate: 'gate:ui', prFails: 'git push failed: rejected', prFailsOn: 'fix-r1-pr' },
+  )
+  check(
+    'a push that fails after the fix round skips the rechecks and leaves the gate failing',
+    !r.calls.some((c) => c.startsWith('recheck:')) &&
+      r.logs.some((m) => /Rechecks skipped after fix round 1: The branch was not pushed: git push failed/.test(m)) &&
+      r.out.gates.some((g) => g.gate === 'ui' && !g.pass),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { ciSha: (n) => (n === 1 ? 'c0' : 'c1') })
+  const firstGate = r.calls.findIndex((c) => c.startsWith('gate:'))
+  check(
+    'a CI result for an older commit is waited past until CI reports on the pushed one',
+    r.calls.indexOf('control:verify-ci-2') > -1 && r.calls.indexOf('control:verify-ci-2') < firstGate && r.out.ci.sha === 'c1',
   )
 }
 {

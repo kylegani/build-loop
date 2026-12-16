@@ -589,6 +589,8 @@ const runChecks = async (label) => {
 // Pushes the branch and opens (or updates) the pull request, then reads CI
 // until it settles. The script waits at most about 9 minutes per call, so a
 // long CI run takes several calls. Without GitHub the stage is skipped.
+// A result for any commit but the one just pushed counts as pending: right
+// after a push the pull request can still show the last commit's checks.
 const runCi = async (label) => {
   if (!GITHUB) return { state: 'skipped', failing: [] }
   const pr = await control(
@@ -596,14 +598,27 @@ const runCi = async (label) => {
     `${label}-pr`,
     'CI',
   )
-  if (!pr.ok) return { state: 'error', reason: pr.reason, failing: [] }
+  if (!pr.ok) return { state: 'error', reason: `The branch was not pushed: ${pr.reason || 'no reason given'}`, failing: [] }
   let ci = { state: 'pending' }
-  for (let i = 0; i < CI_POLLS && ci.state === 'pending'; i++)
+  for (let i = 0; i < CI_POLLS && ci.state === 'pending'; i++) {
     ci = await control(`node scripts/loop/ship.mjs ci --slug ${SLUG}`, `${label}-ci-${i + 1}`, 'CI')
-  if (ci.state === 'pending') log(`CI still running after ${CI_POLLS} waits; the gates read what has finished.`)
-  return { ...ci, prUrl: pr.url }
+    if (!ci.ok || !ci.state) ci = { state: 'error', reason: `CI could not be read: ${ci.reason || 'no reason given'}`, failing: [] }
+    else if (ci.state !== 'pending' && pr.sha && ci.sha && ci.sha !== pr.sha) ci = { ...ci, state: 'pending' }
+  }
+  if (ci.state === 'pending') log(`CI still running after ${CI_POLLS} waits.`)
+  return { ...ci, prUrl: pr.url, sha: pr.sha || ci.sha }
 }
 const ciPassed = (ci) => Boolean(ci) && (ci.state === 'pass' || ci.state === 'skipped' || ci.state === 'none')
+// The gates start only once CI has a result for the pushed commit. In all four
+// passes of Minerva's first slice the push failed, the gates read a branch CI
+// never saw, and the tests gate's lead finding was "CI has not run".
+const ciHasResult = (ci) => Boolean(ci) && ['pass', 'fail', 'none', 'skipped'].includes(ci.state)
+const ciMissing = (ci) =>
+  !ci
+    ? 'CI did not run.'
+    : ci.state === 'pending'
+      ? `CI had no result for ${ci.sha || 'the pushed commit'} after ${CI_POLLS} waits.`
+      : ci.reason || `CI is ${ci.state}.`
 
 try {
   // --- Audit mode: the whole repo against the readiness standard ----------------
@@ -1304,7 +1319,13 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       result.checks = await runChecks('checks')
       phase('CI')
       result.ci = await runCi('verify')
-      if (GITHUB && result.ci.state !== 'error') {
+      if (!ciHasResult(result.ci)) {
+        result.verifyStopped = ciMissing(result.ci)
+        log(`Verify stopped before the gates: ${result.verifyStopped}`)
+      }
+    }
+    if (allBuilt && !result.verifyStopped) {
+      if (GITHUB) {
         const matrix = await control(`node scripts/loop/ship.mjs matrix --projects ${quote(projects)}`, 'matrix', 'CI')
         result.ci.missingProjects = matrix.missing || []
       }
@@ -1355,6 +1376,10 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         result.ci = {
           ...(await runCi(`fix-r${result.fixRounds}`)),
           missingProjects: (result.ci && result.ci.missingProjects) || [],
+        }
+        if (!ciHasResult(result.ci)) {
+          log(`Rechecks skipped after fix round ${result.fixRounds}: ${ciMissing(result.ci)} The gates stay as they were.`)
+          break
         }
         phase('Verify')
         const again = []
@@ -1413,7 +1438,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       ...(MERGE_MODE ? [] : [`This project's approver never merges (approve.mode is "${(CONFIG.approve && CONFIG.approve.mode) || 'hand-back'}"${GITHUB ? '' : ', and CI is off'}).`]),
       ...(risk.runnerFailed ? [`The risk check didn't run: ${risk.reason}`] : risk.reasons || []),
       ...(result.checks && !result.checks.ok ? [`Checks still fail: ${result.checks.failures.map((f) => f.check).join(', ')}`] : []),
-      ...(!ciPassed(result.ci) ? [`CI is ${result.ci ? result.ci.state : 'not run'}`] : []),
+      ...(!ciPassed(result.ci) ? [`CI is ${result.ci ? result.ci.state : 'not run'}${result.ci && result.ci.reason ? `: ${result.ci.reason}` : ''}`] : []),
       ...result.gates.filter(failed).map((g) => `Gate ${g.gate} fails: ${g.summary}`),
       ...result.decisions.map((d) => `Decision open: ${d}`),
       ...(leftOut.length ? [`Not built: ${leftOut.map((t) => t.id).join(', ')}`] : []),
