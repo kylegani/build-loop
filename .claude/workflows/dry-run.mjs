@@ -2,9 +2,13 @@
 // Each scenario runs the real build-loop.js with agents that return canned
 // results, and checks one behaviour: the agent cap, waves and dependencies,
 // previews, research, follow-ups, partial builds, the stop switch, the budget,
-// the run lock, audit mode, script checks before gates, one fix round, the
-// approver's merge and hand-back rules, teardown on every exit, the owner
-// flow, the saved task graph, and fixers merged into a few groups.
+// the run lock, audit mode, script checks before gates, CI on the pushed
+// commit before any gate, the fix round (pass worked out in code, planned fix
+// tasks, fixed only when a commit touched the file, exact rechecks), the
+// spec's decisions before building, runner output and payload checksums,
+// quoting, the approver's merge and hand-back rules (a certain hand-back by
+// script), teardown on every exit, the owner flow, the saved task graph, and
+// fixers merged into a few groups.
 // Run it after every change to build-loop.js (scripts/loop/self-check.mjs does):
 //   node .claude/workflows/dry-run.mjs
 import { spawnSync } from 'node:child_process'

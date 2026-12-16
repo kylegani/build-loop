@@ -18,9 +18,9 @@ export const meta = {
     },
     { title: 'Integrate', detail: 'the check script and a commit after each wave' },
     { title: 'Checks', detail: "the project's own checks, run by script" },
-    { title: 'CI', detail: 'push the branch, open the pull request, read its checks' },
+    { title: 'CI', detail: 'push the branch, open the pull request, wait for CI on the pushed commit' },
     { title: 'Verify', detail: 'tests, ui, api, copy, security, docs, readiness (or one review gate in the owner flow)' },
-    { title: 'Fix', detail: 'one round of a few fixers grouped by task or folder, then the lead' },
+    { title: 'Fix', detail: 'findings planned into fix tasks, built by fixers, rechecked, then the lead' },
     { title: 'Audit', detail: 'the whole repo against the readiness standard, turned into tasks' },
     { title: 'Document', detail: 'record conventions and write the run report' },
     { title: 'Approve', detail: 'merge and check the deployed site, or hand back to the owner' },
@@ -45,7 +45,8 @@ export const meta = {
 //   stages          default spec, research, build, verify, document, approve,
 //                   retro; 'audit' runs the readiness audit
 //   gates           default tests, ui, api, copy, security, docs, readiness
-//   maxFixRounds    default from the settings (1)
+//   maxFixRounds    default from the settings (1); a round after the first runs
+//                   only when the one before it fixed a finding
 //   model, maxParallel, effort, useAgentTypes, turnCap   override the settings
 //   allowOverBudget build and fix even when the spend is over budget
 //   decisions       decisions the owner made: the spec, builders and the docs
