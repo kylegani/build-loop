@@ -1,7 +1,7 @@
 ---
 name: loop-gate
 description: Runs one verification gate of the build loop and reports findings with evidence; changes nothing.
-tools: Read, Bash, Grep, Glob, Skill, ToolSearch
+tools: Read, Bash, Grep, Glob, Skill
 maxTurns: 90
 effort: medium
 hooks:

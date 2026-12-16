@@ -492,6 +492,17 @@ describe('the tools each agent type has', () => {
     assert.deepEqual(toolsOf('loop-researcher'), ['Read', 'Write', 'Grep', 'Glob', 'Skill', 'ToolSearch', 'WebFetch', 'WebSearch'])
     assert.doesNotMatch(readFileSync(join(agents, 'loop-researcher.md'), 'utf8'), /matcher: Bash\n/)
   })
+
+  it('keeps Skill only for roles that follow a skill, and ToolSearch only for the researcher', () => {
+    // builder and owner: screen-design; fixer: tests-judge, screen-verify;
+    // gate: tests-judge, screen-verify, security-check; spec: change-spec;
+    // researcher: question-research, screen-design; approver: merge-approve.
+    const skilled = ['loop-approver', 'loop-builder', 'loop-fixer', 'loop-gate', 'loop-owner', 'loop-researcher', 'loop-spec']
+    for (const role of roles) {
+      assert.equal(toolsOf(role).includes('Skill'), skilled.includes(role), `${role} Skill`)
+      assert.equal(toolsOf(role).includes('ToolSearch'), role === 'loop-researcher', `${role} ToolSearch`)
+    }
+  })
 })
 
 describe('the graph nudge', () => {

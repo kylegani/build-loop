@@ -1,7 +1,7 @@
 ---
 name: loop-approver
 description: Decides whether a build loop run merges, checks it after the merge, and hands back to the owner with concerns when it doesn't hold.
-tools: Read, Write, Bash, Grep, Glob, Skill, ToolSearch
+tools: Read, Write, Bash, Grep, Glob, Skill
 maxTurns: 110
 effort: high
 hooks:
