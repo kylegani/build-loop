@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 // The build loop's cost report. Reads a workflow
 // run's agent transcripts and writes what each agent used: turns, tool calls,
-// graph queries and searches, context read (cache reads plus cache writes plus
-// fresh input) and output.
+// graph queries and searches, its first request (the context it starts with),
+// and its context read split into cache reads, cache writes and uncached
+// input, plus output. Context read is the sum of those three.
+//
+// A transcript writes one model response as several lines, one per content
+// block, each repeating the response's usage. Usage is counted once per
+// message id, so a response with three blocks counts once, not three times.
 // Writes docs/build-loop/runs/<slug>/cost.md and adds the run to
 // docs/build-loop/costs.json, which `run.mjs start` uses to estimate the next
 // run before it starts.
@@ -84,55 +89,81 @@ for (const file of readdirSync(dir).filter((f) => /^agent-.*\.jsonl$/.test(f))) 
     tools: 0,
     graph: 0,
     search: 0,
+    firstRequest: 0,
     context: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    input: 0,
     output: 0,
   }
-  for (const line of readFileSync(join(dir, file), 'utf8').split('\n')) {
-    let e
-    try {
-      e = JSON.parse(line)
-    } catch {
-      continue
-    }
-    const u = e?.message?.usage
-    if (e?.type !== 'assistant' || !u) continue
-    a.turns += 1
-    if (e.message.model)
-      a.model = e.message.model.replace(/^claude-/, '').replace(/-\d{8}$/, '')
-    a.context +=
-      (u.input_tokens ?? 0) +
-      (u.cache_read_input_tokens ?? 0) +
-      (u.cache_creation_input_tokens ?? 0)
-    a.output += u.output_tokens ?? 0
-    for (const c of e.message.content ?? []) {
+  // Usage per response, in the order the responses came. A later line of the
+  // same response replaces an earlier one, so its final output count is used.
+  const responses = new Map()
+  readFileSync(join(dir, file), 'utf8')
+    .split('\n')
+    .forEach((line, index) => {
+      let e
+      try {
+        e = JSON.parse(line)
+      } catch {
+        return
+      }
+      const u = e?.message?.usage
+      if (e?.type !== 'assistant' || !u) return
+      responses.set(e.message.id ?? `line-${index}`, u)
+      if (e.message.model)
+        a.model = e.message.model.replace(/^claude-/, '').replace(/-\d{8}$/, '')
+      // Each line holds its own content blocks, so tool calls count per line.
+      for (const c of e.message.content ?? []) {
       if (c?.type !== 'tool_use') continue
       a.tools += 1
       const command = String(c.input?.command ?? '')
       if (/(^|[;&|]\s*)graphify (affected|explain|path|query)\b/.test(command)) a.graph += 1
       else if (c.name === 'Grep' || c.name === 'Glob' || /(^|[;&|]\s*)(grep|rg|find)\b/.test(command)) a.search += 1
-    }
+      }
+    })
+  for (const u of responses.values()) {
+    const request = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
+    if (a.turns === 0) a.firstRequest = request
+    a.turns += 1
+    a.context += request
+    a.cacheRead += u.cache_read_input_tokens ?? 0
+    a.cacheWrite += u.cache_creation_input_tokens ?? 0
+    a.input += u.input_tokens ?? 0
+    a.output += u.output_tokens ?? 0
   }
   agents.push(a)
 }
 agents.sort((x, y) => y.context - x.context)
 
+// tokens, output, agents and models are the keys runs recorded before the
+// split; run.mjs estimates from tokens and agents, so old and new runs mix.
+// firstRequest is the sum over the role's agents; divide by agents for the
+// average.
 const byRole = {}
 for (const a of agents) {
   const role = a.label.split(':')[0]
-  byRole[role] ??= { agents: 0, tokens: 0, output: 0, models: {} }
-  byRole[role].agents += 1
-  byRole[role].tokens += a.context
-  byRole[role].output += a.output
-  byRole[role].models[a.model || 'unknown'] =
-    (byRole[role].models[a.model || 'unknown'] ?? 0) + 1
+  byRole[role] ??= { agents: 0, tokens: 0, output: 0, models: {}, cacheRead: 0, cacheWrite: 0, input: 0, firstRequest: 0 }
+  const r = byRole[role]
+  r.agents += 1
+  r.tokens += a.context
+  r.output += a.output
+  r.cacheRead += a.cacheRead
+  r.cacheWrite += a.cacheWrite
+  r.input += a.input
+  r.firstRequest += a.firstRequest
+  r.models[a.model || 'unknown'] = (r.models[a.model || 'unknown'] ?? 0) + 1
 }
 const totals = agents.reduce(
   (t, a) => ({
     context: t.context + a.context,
     output: t.output + a.output,
     turns: t.turns + a.turns,
+    cacheRead: t.cacheRead + a.cacheRead,
+    cacheWrite: t.cacheWrite + a.cacheWrite,
+    input: t.input + a.input,
   }),
-  { context: 0, output: 0, turns: 0 },
+  { context: 0, output: 0, turns: 0, cacheRead: 0, cacheWrite: 0, input: 0 },
 )
 
 if (peek) {
@@ -147,22 +178,24 @@ const report = [
   '',
   `Written by scripts/loop/cost.mjs from ${dir.replace(homedir(), '~')}.`,
   '',
-  `${flow ? `The ${flow} flow. ` : ''}${agents.length} agents, ${totals.turns} turns, ${m(totals.context)} tokens of context read, ${k(totals.output)} written.`,
+  `${flow ? `The ${flow} flow. ` : ''}${agents.length} agents, ${totals.turns} turns (model responses, each counted once), ${m(totals.context)} tokens of context read: ${m(totals.cacheRead)} cache reads, ${m(totals.cacheWrite)} cache writes and ${m(totals.input)} uncached input. ${k(totals.output)} written.`,
   '',
-  '| Agent | Model | Turns | Tool calls | Graph queries | Searches | Context read | Written |',
-  '|---|---|---|---|---|---|---|---|',
+  'First request is the context an agent starts with, before it does any work; every later response re-reads it.',
+  '',
+  '| Agent | Model | Turns | Tool calls | Graph queries | Searches | First request | Context read | Written |',
+  '|---|---|---|---|---|---|---|---|---|',
   ...agents.map(
     (a) =>
-      `| ${a.label} | ${a.model || '?'} | ${a.turns} | ${a.tools} | ${a.graph} | ${a.search} | ${m(a.context)} | ${k(a.output)} |`,
+      `| ${a.label} | ${a.model || '?'} | ${a.turns} | ${a.tools} | ${a.graph} | ${a.search} | ${k(a.firstRequest)} | ${m(a.context)} | ${k(a.output)} |`,
   ),
   '',
-  '| Role | Agents | Models | Context read | Average per agent |',
-  '|---|---|---|---|---|',
+  '| Role | Agents | Models | Cache reads | Cache writes | Uncached input | Written | Context read | Average per agent | Average first request |',
+  '|---|---|---|---|---|---|---|---|---|---|',
   ...Object.entries(byRole).map(
     ([role, r]) =>
       `| ${role} | ${r.agents} | ${Object.entries(r.models)
         .map(([model, n]) => `${model} ${n}`)
-        .join(', ')} | ${m(r.tokens)} | ${m(r.tokens / r.agents)} |`,
+        .join(', ')} | ${m(r.cacheRead)} | ${m(r.cacheWrite)} | ${m(r.input)} | ${k(r.output)} | ${m(r.tokens)} | ${m(r.tokens / r.agents)} | ${k(r.firstRequest / r.agents)} |`,
   ),
   '',
 ].join('\n')
