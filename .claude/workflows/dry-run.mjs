@@ -1193,6 +1193,10 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
       !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) &&
       /Gate tests fails: .*returned nothing/.test(handback(r)),
   )
+  check(
+    'a gate that judged nothing saves no gated commit, so the next pass reviews the whole change',
+    /"access":\{"sha"/.test(r.prompts['control:state-verify'] || '') && !/"tests":\{"sha"/.test(r.prompts['control:state-verify'] || ''),
+  )
 }
 
 // --- Four gates ----------------------------------------------------------------------
@@ -1264,7 +1268,8 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
       /wordy/.test(words) &&
       !/no rate limit/.test(words) &&
       !/abc1234/.test(r.prompts['gate:ui'] || '') &&
-      /merge-base --is-ancestor abc1234 HEAD/.test(access),
+      /merge-base --is-ancestor abc1234 HEAD/.test(access) &&
+      !/wider than the diff/.test(access),
   )
   check(
     'the gated commit and each gate verdict are saved for the next pass',

@@ -1367,7 +1367,10 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
     // the report keeps the kinds the separate gates used to give.
     access: () => {
       const lenses = ['security', 'access', ...(queryTasks.length ? ['scale'] : []), ...(apiTasks.length ? ['api'] : [])]
-      return `Gate: access. ${scopeFor('access')} 1) Security: use the security-check skill on that diff. 2) Access and tenancy: review the whole feature this run touched (its tasks: ${featureFiles()}), which is wider than the diff, against ${CONFIG.readiness}: every route against every role, a record from another account or tenant, hidden controls against server refusals, and auth in each handler rather than in a parent.${
+      const feature = earlierGates.access
+        ? 'the code that diff touches and what calls it'
+        : `the whole feature this run touched (its tasks: ${featureFiles()}), which is wider than the diff`
+      return `Gate: access. ${scopeFor('access')} 1) Security: use the security-check skill on that diff. 2) Access and tenancy: review ${feature}, against ${CONFIG.readiness}: every route against every role, a record from another account or tenant, hidden controls against server refusals, and auth in each handler rather than in a parent.${
         queryTasks.length
           ? ` 3) These tasks change queries (${queryTasks.map((t) => t.id).join(', ')}), so review them through the data-at-scale lens too: paging with a stable order, bounded queries and silent caps, filtering after the limit, indexes, a query per row, and a search index used as the authority.`
           : ''
@@ -1388,6 +1391,8 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
   // access takes the security-check skill, so it runs as a gate (with Skill)
   // on the strong model and at the reviewers' effort.
   const runGates = async (which) => {
+    const unknown = which.filter((g) => !GATE_PROMPTS[g])
+    if (unknown.length) log(`No such gate: ${unknown.join(', ')}. The gates are tests, ui, access and words.`)
     const active = which.filter((g) => GATE_PROMPTS[g]).filter((g) => g !== 'ui' || (uiTasks.length && SCREENS))
     // A gate agent that returns nothing, or fails, counts as a failed gate
     // with that reason. It used to drop out of result.gates, so the run could
@@ -1773,8 +1778,10 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
       ]
       // Each gate's verdict and open findings, with the commit the gates
       // judged, so a later pass of this slug reads only what changed since.
+      // A gate that judged nothing saves no commit, so the next pass reviews
+      // the whole change.
       const gateRecord = Object.fromEntries(
-        result.gates.map((g) => {
+        result.gates.filter((g) => !g.noResult).map((g) => {
           const lines = [
             ...g.findings.map((f) => `[${f.severity}] ${f.where}: ${f.problem}`),
             ...g.uncovered.map((u) => `[untested] ${u}`),
