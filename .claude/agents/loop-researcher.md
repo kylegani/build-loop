@@ -1,6 +1,6 @@
 ---
 name: loop-researcher
-description: Answers one research question for the build loop from the one kind of source its kind allows, and writes the decision.
+description: Answers one build loop task's research questions (at most two), each from the one kind of source its kind allows, and writes the decisions.
 tools: Read, Write, Grep, Glob, Skill, ToolSearch, WebFetch, WebSearch
 maxTurns: 75
 effort: medium
