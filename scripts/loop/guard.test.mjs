@@ -2,7 +2,7 @@
 //   node --test scripts/loop/guard.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -33,6 +33,10 @@ function guard(command, role, call = { agent_id: 'a1' }) {
   })
   return { allowed: result.status === 0, message: result.stderr }
 }
+
+// install.mjs lives only at the root of the build loop's own repo; an
+// installed copy has none, so the tests that run it are skipped there.
+const NO_INSTALLER = existsSync(join(ROOT, 'install.mjs')) ? false : 'install.mjs lives only in the build loop repo'
 
 describe('segments', () => {
   it('splits a command into the programs it runs, without runners or env assignments', () => {
@@ -465,7 +469,7 @@ describe('how the guard is wired', () => {
     }
   })
 
-  it('hooks every write tool, as well as Bash, in the settings install writes', () => {
+  it('hooks every write tool, as well as Bash, in the settings install writes', { skip: NO_INSTALLER }, () => {
     const target = mkdtempSync(join(tmpdir(), 'guard-install-'))
     spawnSync('git', ['init', '-q', target])
     const r = spawnSync('node', [join(ROOT, 'install.mjs'), target], { encoding: 'utf8' })
@@ -508,7 +512,7 @@ describe('the tools each agent type has', () => {
   })
 })
 
-describe('the installer', () => {
+describe('the installer', { skip: NO_INSTALLER }, () => {
   const INSTALL = join(ROOT, 'install.mjs')
   const install = (...args) => spawnSync('node', [INSTALL, ...args], { encoding: 'utf8' })
   const fresh = () => {
