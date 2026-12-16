@@ -430,6 +430,10 @@ describe('the guard hook on shell writes', () => {
       'git checkout HEAD~3 -- scripts/loop/guard.mjs',
       `node -e "require('fs').writeFileSync('scripts/loop/guard.mjs', '')"`,
       'echo x >> ~/.zshrc',
+      'rm -rf /',
+      'rm -rf ~',
+      `rm -rf ${ROOT}`,
+      'rm -rf ..',
       ...(MAIN_ROOT !== ROOT ? [`echo x > ${MAIN_ROOT}/notes.md`] : []),
     ])
       assert.equal(guard(command, 'loop-builder', { agent_id: 'a1', cwd: ROOT }).allowed, false, command)
@@ -441,6 +445,7 @@ describe('the guard hook on shell writes', () => {
       'cp scripts/loop/guard.mjs /tmp/guard.copy',
       'sed -n 1,5p scripts/loop/guard.mjs',
       'echo x > docs/notes.md',
+      'cp /tmp/x.ts .',
       'node scripts/loop/run.mjs state --slug x 2>&1 | tail -5',
     ])
       assert.equal(guard(command, 'loop-builder', { agent_id: 'a1', cwd: ROOT }).allowed, true, command)

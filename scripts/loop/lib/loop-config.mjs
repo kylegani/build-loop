@@ -923,9 +923,11 @@ function writeTargets(run) {
   const args = w.slice(1)
   const free = args.filter((a) => !a.text.startsWith('-'))
   const after = (...flags) => args.flatMap((a, i) => (flags.includes(a.text) ? [args[i + 1]] : flags.some((f) => f.startsWith('--') && a.text.startsWith(`${f}=`)) ? [plainWord(a.text.slice(a.text.indexOf('=') + 1))] : [])).filter(Boolean)
-  if (name === 'tee' || name === 'mv') return free
+  const removed = (words) => words.map((word) => ({ ...word, removes: true }))
+  if (name === 'tee') return free
+  if (['mv', 'rm', 'rmdir', 'unlink', 'shred'].includes(name)) return removed(free)
   if (['cp', 'install', 'rsync', 'ln', 'scp'].includes(name)) return [...free.slice(-1), ...after('-t', '--target-directory')]
-  if (['rm', 'rmdir', 'unlink', 'shred', 'truncate', 'touch', 'chmod', 'chown', 'chgrp', 'chflags', 'xattr', 'setfacl'].includes(name)) return free
+  if (['truncate', 'touch', 'chmod', 'chown', 'chgrp', 'chflags', 'xattr', 'setfacl'].includes(name)) return free
   if (name === 'sed' || name === 'gsed') {
     if (!args.some((a) => (/^-[A-Za-z]*i/.test(a.text) && !a.text.startsWith('--')) || a.text.startsWith('--in-place'))) return []
     const files = free.filter((a) => a.text !== '')
@@ -937,7 +939,9 @@ function writeTargets(run) {
   if (name === 'wget') return after('-O', '--output-document')
   if (name === 'git') {
     const { sub, args: rest } = gitParts(w)
-    if (['rm', 'mv', 'checkout', 'restore'].includes(sub)) return rest.filter((a) => !a.text.startsWith('-'))
+    const paths = rest.filter((a) => !a.text.startsWith('-'))
+    if (sub === 'rm' || sub === 'mv') return removed(paths)
+    if (sub === 'checkout' || sub === 'restore') return paths
   }
   return []
 }
@@ -960,6 +964,8 @@ export function shellWriteRefusal(command, ctx, config = loopConfig()) {
     if (!t || t.startsWith('/dev/')) continue
     const abs = resolve(ctx.cwd, t)
     for (const p of new Set([abs, realish(abs)])) {
+      if (word.removes && (within(ctx.worktree, p) !== null || within(ctx.home, p) !== null))
+        return `A loop agent never removes or replaces a folder that holds the worktree or the home folder (${t}).`
       const shared = within(p, ctx.loopDir)
       if (shared !== null) {
         if (CONTROL_FILES.has(shared.split(/[\\/]/)[0])) return `The loop's own scripts keep ${p}; no agent writes it.`
