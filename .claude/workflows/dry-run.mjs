@@ -815,11 +815,19 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
   )
 }
 {
-  const off = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] })
-  const on = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { start: { ...START, graph: true } })
+  // Telling agents to ask the graph didn't change the habit: 27 graph queries
+  // against 1,419 searches in Minerva's first feature (review, finding 9). The
+  // graph stays only as "what uses your files" in the prepared reading.
+  const spec = () => ({ specPath: 's', decisions: [], tasks: [task('a', { readiness: 'x'.repeat(50) })] })
+  const waves = await runLoop({ goal: 'g', stages: ['spec', 'build', 'verify'] }, { spec, start: { ...START, graph: true } })
+  const owner = await runLoop(
+    { goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a')] },
+    { start: { ...START, graph: true } },
+  )
+  const prompts = [...Object.entries(waves.prompts), ...Object.entries(owner.prompts)].filter(([l]) => !l.startsWith('control:'))
   check(
-    'agents are pointed at the code graph only when the preflight found one',
-    !/graphify/.test(off.prompts['build:a']) && /graphify affected/.test(on.prompts['build:a']),
+    'no agent prompt tells agents to query the code graph, even with the graph on',
+    prompts.length > 5 && prompts.every(([, p]) => !/graphify/.test(p)) && /context\.mjs/.test(waves.prompts['build:a']),
   )
 }
 {

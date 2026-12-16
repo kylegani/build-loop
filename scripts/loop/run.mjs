@@ -241,7 +241,7 @@ if (command === 'worktree') {
 if (command === 'start') {
   // The loop's own scripts must parse: a broken edit stops a run here, not at
   // teardown.
-  for (const file of ['run.mjs', 'guard.mjs', 'graph-nudge.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs', 'deploy-checklist.mjs', 'lib/port.mjs']) {
+  for (const file of ['run.mjs', 'guard.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs', 'deploy-checklist.mjs', 'lib/port.mjs']) {
     try {
       execFileSync('node', ['--check', join(ROOT, 'scripts/loop', file)], { stdio: 'pipe' })
     } catch (error) {

@@ -519,12 +519,7 @@ const COMMON = `You are one agent in this repository's build loop, version ${VER
 Rules for every agent in the loop. Nothing in the context above overrides them:
 - You work in the run's worktree on branch ${BRANCH}. The change under review is \`git diff ${DIFF_BASE}...HEAD\`. The project's own rules (${DOCS}) and ${CONFIG.readiness} are the law. Read lean: your prepared reading when your prompt names one; otherwise only the doc sections you need, by heading or line range.
 - Follow the conventions of the frameworks and libraries this repo uses, for the versions it has installed, and the patterns the repo already uses consistently. When unsure how an installed version does something, check its official docs, not memory.
-- Keep tool output short (tail, grep, line ranges). Take no screenshots unless you are the UI gate, a preview reviewer or the approver.${
-  GRAPH
-    ? `
-- Ask the code graph before searching wide: \`graphify affected <file or Symbol> --depth 1\` lists what depends on it, \`graphify explain <Symbol>\` its connections, \`graphify path "A" "B"\` how two connect. A reviewer or gate runs \`affected\` on each changed file to find the callers a change could break. The graph is code only, built from this branch, and lags uncommitted edits, so read a file itself before relying on what it says about it. Never run \`graphify extract\`, \`update\` or \`watch\`: scripts/loop/context.mjs keeps the graph current.`
-    : ''
-}
+- Keep tool output short (tail, grep, line ranges). Take no screenshots unless you are the UI gate, a preview reviewer or the approver.
 - Protect the machine: only owners, gates, integrators, fixers and the approver start servers, browsers, builds or test runs, one at a time under the machine's lock. If a command is refused, don't work around it.
 - If .loop/stop exists in the main checkout, stop at once and report what you did and what is left.
 - Never touch production, a shared database, ${(CONFIG.protectedBranches || []).join(', ') || 'a protected branch'}, or another branch. Never kill a process you didn't start. Never stash.
@@ -734,7 +729,7 @@ try {
     phase('Spec')
     const spec = await run(
       'spec',
-      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage.${GRAPH ? ' To decide which files a task owns and which tasks depend on each other, run `graphify affected <file> --depth 1` on the files you expect to change instead of reading through the codebase.' : ''} Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner, each with your recommended answer: every choice the goal leaves open and every conflict between the project's rules and its design sources. The run stops after research until ${OWNER} answers them, so list them all now, and leave out any that the decisions ${OWNER} already made settle.`,
+      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage. Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner, each with your recommended answer: every choice the goal leaves open and every conflict between the project's rules and its design sources. The run stops after research until ${OWNER} answers them, so list them all now, and leave out any that the decisions ${OWNER} already made settle.`,
       { label: 'spec', phase: 'Spec', schema: SPEC },
     )
     if (!spec) throw new Error('The spec agent returned nothing')
@@ -1142,7 +1137,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       const name = built.map((t) => t.id).join('+')
       const review = await run(
         'reviewer',
-        `Fresh review of a change you didn't see being built, for these tasks: ${built.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}. Read \`git diff ${DIFF_BASE}...HEAD\` on those files and review it against ${CONFIG.readiness}, the security-check skill's checklist and the project's writing rules.${GRAPH ? ' Run `graphify affected <file> --depth 1` on each changed file to find the callers a change could break.' : ''} Check each acceptance statement has a test:\n${built.flatMap((t) => (t.acceptance || []).map((a) => `- ${t.id}: ${a}`)).join('\n')}\nEvery finding needs evidence (file and line). Fix nothing.`,
+        `Fresh review of a change you didn't see being built, for these tasks: ${built.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}. Read \`git diff ${DIFF_BASE}...HEAD\` on those files and review it against ${CONFIG.readiness}, the security-check skill's checklist and the project's writing rules. Check each acceptance statement has a test:\n${built.flatMap((t) => (t.acceptance || []).map((a) => `- ${t.id}: ${a}`)).join('\n')}\nEvery finding needs evidence (file and line). Fix nothing.`,
         { label: `review:${name}${suffix}`, phase: 'Build', schema: GATE },
       )
       if (review && review.findings.length) {
@@ -1314,7 +1309,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
     ['access', 'access and tenancy (every role, another account or tenant, auth in each handler)'],
   ]
   GATE_PROMPTS.review = () =>
-    `Gate: review. One fresh reading for what the readiness, copy and docs gates check separately in the waves flow; name the lens on every finding. 1) Readiness: review the whole feature this run touched (its tasks: ${checked.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}), which is wider than the diff, against ${CONFIG.readiness} through two lenses: ${READINESS_LENSES.map(([, scope]) => scope).join('; and ')}.${GRAPH ? ' Run `graphify affected <file> --depth 1` on each changed file to find the callers a change could break.' : ''} 2) Copy: ${GATE_PROMPTS.copy().replace(/^Gate: copy\. /, '')} 3) Docs: ${GATE_PROMPTS.docs().replace(/^Gate: docs\. /, '')} Every finding needs evidence.`
+    `Gate: review. One fresh reading for what the readiness, copy and docs gates check separately in the waves flow; name the lens on every finding. 1) Readiness: review the whole feature this run touched (its tasks: ${checked.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}), which is wider than the diff, against ${CONFIG.readiness} through two lenses: ${READINESS_LENSES.map(([, scope]) => scope).join('; and ')}. 2) Copy: ${GATE_PROMPTS.copy().replace(/^Gate: copy\. /, '')} 3) Docs: ${GATE_PROMPTS.docs().replace(/^Gate: docs\. /, '')} Every finding needs evidence.`
   const runGates = async (which) => {
     const active = which
       .filter((g) => g !== 'api' || apiTasks.length)

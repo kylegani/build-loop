@@ -36,9 +36,9 @@ Across eight changes the waves flow read 1,246M tokens: 47% building, 17% fixing
 
 ## The code graph
 
-When graphify is on the PATH and `graph` isn't false, the worktree command builds a code-only graph of the run's branch in `graphify-out/` (local, tree-sitter, no tokens; about 40 seconds on a large repo). `context.mjs` rebuilds it when it is older than the branch's last commit, never beside a heavy process, and adds "How your files connect" (what uses each owned file and what it imports) to every prepared reading. The shared prompt tells agents to ask the graph (`graphify affected`, `explain`, `path`) before searching wide, and reviewers to run `affected` on each changed file to find the callers a change could break.
+When graphify is on the PATH and `graph` isn't false, the worktree command builds a code-only graph of the run's branch in `graphify-out/` (local, tree-sitter, no tokens; about 40 seconds on a large repo). `context.mjs` rebuilds it when it is older than the branch's last commit, never beside a heavy process, and adds "How your files connect" (what uses each owned file and what it imports) to every prepared reading. Only heavy roles may rebuild the graph.
 
-A prompt alone didn't change the habit: one run made 0 graph queries against 88 grep, rg and find commands. So `scripts/loop/graph-nudge.mjs`, a hook on the agents that search code, stops an agent's first search for a name that reads like code and points it at the graph, once per name and at most three times per agent. The same search run again goes through. `cost.md` counts each agent's graph queries and searches, so you can see whether it works. Only heavy roles may rebuild the graph.
+That is all the graph does. Prompts that told agents to query it, and a hook that stopped an agent's first search for a code name, didn't change the habit: Minerva's first feature made 27 graph queries against 1,419 searches. Both are gone. `cost.md` still counts each agent's graph queries and searches.
 
 ## When the approver merges
 
