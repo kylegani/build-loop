@@ -3,7 +3,7 @@
 ## The stages
 
 ```
-Preflight -> Spec -> Research -> Build (waves, or owners) -> Checks -> CI -> Gates -> one Fix round
+Preflight -> Spec -> Research -> Build (waves, or owners) -> Checks -> CI -> Gates -> Fix round
    -> Document -> Approve (merge and check, or hand back) -> Teardown -> Retro
 Audit (on its own): the whole repo against the readiness standard -> a task graph for the next run
 ```
@@ -11,17 +11,17 @@ Audit (on its own): the whole repo against the readiness standard -> a task grap
 | Stage | What happens | Agent type |
 | --- | --- | --- |
 | Preflight | Refuses to run outside the run's own worktree. Takes the run lock, reads the settings, earlier state and the newest 20 lessons, and estimates the cost from earlier runs. | `loop-runner` |
-| Spec | The goal becomes decisions and a task graph, saved as `tasks.json` beside the spec. Each task owns its files, names its areas, asks a research question for anything new, answers the readiness standard, and tags its acceptance statements. | `loop-spec` |
+| Spec | The goal becomes decisions and a task graph, saved as `tasks.json` beside the spec. Each task owns its files, names its areas, asks a research question for anything new, answers the readiness standard, and tags its acceptance statements. Every choice only the owner can make, and every conflict between the project's rules and its design sources, goes in `forOwner` with a recommended answer. While any is open the run stops after research, with the questions in `decisions` and `waitingOnOwner: true`; the owner's answers go in `args.decisions` for the next run, and the spec, builders and docs gate follow them. | `loop-spec` |
 | Research | One write-up per question, from one kind of source: design-reference tools or real products for design, official documentation for the installed version for framework conventions, web search with sources for industry practice, the vendor's own API docs for vendor behaviour. Builders read only the decision. | `loop-researcher` |
 | Preview | A new screen or redesign is built alone, shot at every width and theme, reviewed, and fixed before anything builds on it. | `loop-builder`, `loop-gate`, `loop-fixer` |
 | Build | In the waves flow: waves of tasks whose dependencies are done and whose files don't overlap, two at a time. In the owner flow: one owner per task, in dependency order within each group of connected tasks, then a fresh review of the group. Each agent starts from `scripts/loop/context.mjs`: the stack and versions, only the doc sections its areas need, and what uses its files. It designs its own screen with `screen-design`. | `loop-builder` or `loop-owner`, `loop-reviewer` |
 | Integrate | Waves flow only, after each wave: the check script, fixes where tasks meet, and one commit. Owners commit their own tasks. | `loop-integrator` |
 | Checks | `scripts/loop/checks.mjs` runs the project's own checks, copied from CI. A failure goes straight to a fixer with the error text. | `loop-runner` |
-| CI | With GitHub: the branch is pushed, a pull request opened, and its checks read. Without it the stage is skipped and the tests gate runs the tests. | `loop-runner` |
-| Gates | Only what needs judgement: tests (every acceptance statement traced), ui, api, copy, security, docs, and two readiness reviewers. The owner flow runs tests, security, ui, api and one review gate that covers readiness, copy and docs. Gates fix nothing. | `loop-gate`, `loop-reviewer` |
-| Fix | One round: at most `maxFixers` fixers (one in the owner flow), with findings grouped by the task that owns their file, else by folder. Then the checks, CI and a recheck of only what failed. What still fails goes to the lead. | `loop-fixer` |
+| CI | With GitHub: the branch is pushed, a pull request opened, and its checks read. A result for an older commit counts as still running. The gates start only once CI has a result for the pushed commit: a push that fails, or CI still running after every wait, stops Verify with the reason in `verifyStopped`. Without GitHub the stage is skipped and the tests gate runs the tests. | `loop-runner` |
+| Gates | Only what needs judgement: tests (every acceptance statement traced), ui, api, copy, security, docs, and two readiness reviewers. The owner flow runs tests, security, ui, api and one review gate that covers readiness, copy and docs. Gates fix nothing. The loop decides whether a gate passed, not the gate: it passes with no blocker, no major and no untested acceptance statement. Minor findings never fail a gate; they go in `minor` and the report. | `loop-gate`, `loop-reviewer` |
+| Fix | One planning call turns every failing check, blocker, major finding and untested statement, the same problem from two gates once, into fix tasks in the task schema, at most `maxFixers` (one in the owner flow). Each task owns the files its findings cite; a finding the plan leaves out is grouped by the loop, so none is dropped. Fixers build the tasks like a wave, and one that returns nothing runs once more. Then the checks and CI. A finding counts as fixed only when a commit after the gate touched the file it cites; each recheck gets exactly what its gate sent. A further round (up to `maxFixRounds`) runs only when the last one fixed something. What still fails goes to the lead. | `loop-spec`, `loop-fixer` |
 | Document | Conventions recorded, the run report written and committed. | `loop-integrator` |
-| Approve | Merges and checks the result, or hands back (below). | `loop-approver` |
+| Approve | Merges and checks the result, or hands back (below). A certain hand-back needs no approver: the loop writes and posts it. | `loop-approver` |
 | Teardown | Always runs. Kills heavy processes its own agents left, releases the locks, writes the cost report. | `loop-runner` |
 | Retro | Lessons, and every proposed change to the loop as a check: a dry-run case, a guard rule, a script check or a setting. | `loop-retro` |
 
@@ -47,6 +47,8 @@ Only in `approve.mode: "merge"`, which needs GitHub, and only when the checks, C
 After a merge it waits for the deploy (`approve.deployWorkflow`), checks the site serves the merge commit (`approve.versionCheck`), runs the smoke command and proves the acceptance statements tagged `[deployed]`. A failure in the run's own work gets one fix round and a second merge; if that fails too, the approver reverts its own merges so the base branch is never left broken, and hands back.
 
 In `"hand-back"` mode (the default) the approver never merges. It writes its verdict on the pull request: ready, or the concerns that stop it.
+
+When the hand-back is certain, no approver runs, because it may add a reason but never remove one. Certain means a risk path changed, a check or CI doesn't pass, a gate fails, a decision is open or work is left unbuilt. The loop writes the hand-back itself (the reasons, what was tested, the open and minor findings), saves it as the run's `handback.md` and, with GitHub, posts it with `ship.mjs comment`. Only the approver may comment, so that one command is relayed by the runner's model under the approver's agent type.
 
 A hand-back says the outcome, each concern with its evidence, what was tested and what couldn't be.
 
@@ -81,6 +83,8 @@ Rules live in the agent types and the guard hook (`scripts/loop/guard.mjs`), whi
 - **One heavy process at a time.** The check script and screenshots take the heavy lock. A project can take it in its own e2e runner too (see the README).
 - **A stop switch.** `node scripts/loop/run.mjs stop`; the guard then refuses every subagent's next command.
 - **No polling.** The guard refuses sleep loops; the scripts wait in the foreground in pieces under 10 minutes.
+- **Script output.** The loop reads the first complete JSON object a runner returns, whatever text follows it, and runs a runner once more when it returns no JSON. A payload written for a script carries the sha256 of its JSON, in the prompt and as `--sha256`, so the script can refuse a payload the runner changed.
+- **Quoting.** Every value an agent made (task ids, sections, file names, research paths) is quoted before it goes into a command another agent runs. The slug, run id and base must be plain, or the run stops before it starts.
 - **Budget.** `budgetTokens` read per run. Over it, the build pauses after a wave (or a pass of owners) and fix rounds stop; the same slug resumes.
 - **Resume.** A commit after each wave or task, `docs/build-loop/runs/<slug>/state.json`, and the spec's `tasks.json`, which a run with no spec stage loads. A run split as `["spec", "research"]` and then the rest builds the same task graph.
 - **No gates on unfinished work.** Verify and approve wait while the state lists a planned task that isn't built, even one this run never loaded. Gates over part of a change read as much as over all of it, and their verdict is about the wrong thing.
