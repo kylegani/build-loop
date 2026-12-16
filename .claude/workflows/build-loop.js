@@ -305,6 +305,9 @@ const COMMIT_FORM =
 log(
   `Preflight: the ${FLOW} flow, ${MAX_PARALLEL} agents at once, effort ${EFFORT}, agent types ${TYPES ? 'on' : 'off'}, code graph ${GRAPH ? 'on' : 'off'}, CI ${GITHUB ? 'on GitHub' : 'off'}, approve ${MERGE_MODE ? 'merges' : 'hands back'}. ${DONE_BEFORE.size} tasks done in earlier runs. Estimate ${Math.round(((pre.estimate && pre.estimate.tokens) || 0) / 1e6)}M tokens${pre.estimate && pre.estimate.overBudget ? ', over budget' : ''}.`,
 )
+// A retro proposal whose problem came back in another run, and a copy of the
+// loop with no install manifest (scripts/loop/run.mjs start).
+for (const w of pre.warnings || []) log(`Warning: ${w}`)
 
 // --- Schemas -----------------------------------------------------------------
 const FOLLOW_UP = {
@@ -499,8 +502,20 @@ const RETRO = {
     lessons: { type: 'array', items: { type: 'string' } },
     proposals: {
       type: 'array',
-      items: { type: 'string' },
-      description: 'Each one a check: a dry-run case, a guard rule, a script check or a settings value',
+      description: 'Each proposed change to the loop, typed so it can become a check',
+      items: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['dry-run-case', 'script-check', 'guard-rule', 'setting', 'prompt'] },
+          target: { type: 'string', description: 'The loop file the check or change goes in' },
+          problem: { type: 'string', description: 'How the loop behaved and why it matters, in a sentence or two' },
+          evidence: { type: 'string', description: "The agent's label and the words of its result that show the fault" },
+          check: { type: 'string', description: 'The check that fails while the fault is there and passes once it is fixed' },
+          lesson: { type: 'string', description: 'The lesson line this turns into a check, if any' },
+          repeats: { type: 'string', description: 'The id of an earlier open proposal for the same problem, if any' },
+        },
+        required: ['kind', 'target', 'problem', 'evidence', 'check'],
+      },
     },
   },
   required: ['lessons', 'proposals'],
@@ -624,6 +639,7 @@ const result = {
   auditTasks: null,
   report: null,
   retro: null,
+  warnings: pre.warnings || [],
   stopped: false,
 }
 let stopped = false
@@ -1858,13 +1874,43 @@ Screens the run changed: ${uiTasks.map((t) => (t.routes || []).join(', ') || t.t
 }
 
 // --- Retro ------------------------------------------------------------------------------
+// The retro writes lessons as prose and returns each proposed change typed (a
+// kind of check, the file, the problem, the evidence, the check). The loop
+// appends them to docs/build-loop/proposals.json, where the preflight warns
+// about a problem that comes back and the loop-maintain skill, in the build
+// loop's own repo, turns them into checks. Five retros returned 37 proposals as
+// sentences in this result and none became a check (Minerva, first slice).
 if (has('retro') && !result.waitingOnOwner) {
   phase('Retro')
+  const earlier = (pre.openProposals || []).map((p) => `- ${p.id} (${p.kind}, ${p.target}): ${p.problem}`).join('\n')
   result.retro = await run(
     'retro',
-    `Look back at this run. Its cost report is ${RUN_DIR}/cost.md and its report ${RUN_DIR}/report.md. Checks: ${result.checks ? (result.checks.ok ? 'pass' : 'fail') : 'not run'}; CI: ${result.ci ? result.ci.state : 'not run'}; gates: ${result.gates.map((g) => `${g.gate} ${g.pass ? 'pass' : 'fail'}`).join(', ') || 'none'}; fix rounds ${result.fixRounds}; tasks not done: ${(result.notDone || []).join(', ') || 'none'}; open follow-ups ${result.followUpsOpen.length}; decisions sent to the lead: ${result.decisions.join('; ') || 'none'}; approval: ${approval ? `${approval.outcome}${approval.concerns.length ? ` (${approval.concerns.join('; ')})` : ''}` : 'did not run'}. Append dated lessons to docs/build-loop/lessons.md (one line each, starting "- ", only what a future run should do differently). Return each proposed change as a check the lead can add: a dry-run case, a guard rule, a script check or a settings value in .claude/workflows/loop.config.json, never only a sentence of advice.`,
+    `Look back at this run. Its cost report is ${RUN_DIR}/cost.md and its report ${RUN_DIR}/report.md; both name each agent by its label (gate:copy, recheck:ui, fix:r1-2). Checks: ${result.checks ? (result.checks.ok ? 'pass' : 'fail') : 'not run'}; CI: ${result.ci ? result.ci.state : 'not run'}; gates: ${result.gates.map((g) => `${g.gate} ${g.pass ? 'pass' : 'fail'}`).join(', ') || 'none'}; fix rounds ${result.fixRounds}; tasks not done: ${(result.notDone || []).join(', ') || 'none'}; open follow-ups ${result.followUpsOpen.length}; decisions sent to the lead: ${result.decisions.join('; ') || 'none'}; approval: ${approval ? `${approval.outcome}${approval.concerns.length ? ` (${approval.concerns.join('; ')})` : ''}` : 'did not run'}.
+
+Append dated lessons to docs/build-loop/lessons.md (one line each, starting "- ", only what a future run should do differently). A lesson already there that a check in the loop now covers gets its line started "- [done] " instead, so agents stop reading it.
+
+Return every change to the loop you propose as a typed proposal, never only advice: kind (dry-run-case, script-check, guard-rule, setting or prompt; a prompt change only when no check can hold it), target (the loop file it goes in: .claude/workflows/dry-run.mjs, a script in scripts/loop/, scripts/loop/guard.mjs, .claude/workflows/loop.config.json, an agent or skill file), problem (how the loop behaved and why it matters, not the product bug), evidence (the agent's label and the words of its result that show it), check (what fails while the fault is there and passes once it is fixed), and lesson (the lesson line it turns into a check, if one). Product bugs are follow-ups, not proposals.${earlier ? `\n\nOpen proposals from earlier runs. When yours is the same problem, set repeats to its id:\n${earlier}` : ''}`,
     { label: 'retro', phase: 'Retro', schema: RETRO },
-  )
+  ).catch((e) => {
+    log(`The retro failed: ${(e && e.message) || e}`)
+    return null
+  })
+  const proposals = (result.retro && result.retro.proposals) || []
+  if (proposals.length) {
+    const saved = await control(
+      `node scripts/loop/run.mjs save --slug ${SLUG} --run ${RUN_ID} --proposals --json-file .loop/proposals.json --commit`,
+      'save-proposals',
+      'Retro',
+      2,
+      { path: '.loop/proposals.json', json: JSON.stringify({ proposals }) },
+    )
+    result.retro.saved = saved.ok ? saved.ids || [] : []
+    log(
+      saved.ok
+        ? `Saved ${proposals.length} proposals to ${saved.path} (${(saved.ids || []).join(', ')}).`
+        : `The proposals were not saved: ${saved.reason || 'no reason given'}. They are in result.retro.proposals.`,
+    )
+  }
 }
 
 return result

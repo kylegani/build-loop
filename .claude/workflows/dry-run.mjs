@@ -1038,6 +1038,66 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   check('a slug that is not plain stops the run before any agent', Boolean(r.error) && r.calls.length === 0)
 }
 
+// --- Retro proposals -------------------------------------------------------------------
+{
+  // Five retros returned 37 proposals as sentences in the result, and none
+  // became a check (review, finding 9). They are typed now, and saved.
+  const typed = {
+    kind: 'dry-run-case',
+    target: '.claude/workflows/dry-run.mjs',
+    problem: 'A gate failed on minor findings alone.',
+    evidence: 'recheck:copy "None of the three findings is fixed."',
+    check: 'A gate with only minors passes and sends no recheck.',
+    repeats: 'p1',
+  }
+  const r = await runLoop(
+    { goal: 'g', runId: 'wf_1', stages: ['build', 'retro'], tasks: [task('a')] },
+    {
+      start: {
+        ...START,
+        openProposals: [{ id: 'p1', kind: 'setting', target: 'loop.config.json', problem: 'Copy findings had no fix task.' }],
+        warnings: ['Proposal p1, p4 repeats across 2 runs: "Copy findings had no fix task."'],
+      },
+      retro: () => ({ lessons: ['l'], proposals: [typed] }),
+    },
+  )
+  const save = r.prompts['control:save-proposals'] || ''
+  const command = save.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs save')) || ''
+  const items = r.schemas.retro?.properties?.proposals?.items || {}
+  check(
+    "the retro returns each proposal typed: a kind of check, the file, the problem, the evidence and the check",
+    JSON.stringify(items.properties?.kind?.enum) === JSON.stringify(['dry-run-case', 'script-check', 'guard-rule', 'setting', 'prompt']) &&
+      ['kind', 'target', 'problem', 'evidence', 'check'].every((f) => (items.required || []).includes(f)),
+  )
+  check(
+    'the proposals are appended to proposals.json through run.mjs save, with the run id',
+    /^node scripts\/loop\/run\.mjs save --slug change --run wf_1 --proposals --json-file \.loop\/proposals\.json --commit --sha256 [0-9a-f]{64}$/.test(command) &&
+      save.includes(JSON.stringify({ proposals: [typed] })) &&
+      r.calls.indexOf('control:save-proposals') > r.calls.indexOf('retro') &&
+      JSON.stringify(r.out.retro.saved) === JSON.stringify(['p1']),
+  )
+  check(
+    'the preflight logs a warning for a proposal whose problem came back, and the result keeps it',
+    r.logs.some((m) => /^Warning: Proposal p1, p4 repeats across 2 runs/.test(m)) && r.out.warnings.length === 1,
+  )
+  check('the retro sees the open proposals, to mark a repeat by id', /p1 \(setting, loop\.config\.json\): Copy findings had no fix task\./.test(r.prompts.retro || ''))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build', 'retro'], tasks: [task('a')] }, { retro: () => ({ lessons: ['l'], proposals: [] }) })
+  check('a retro with no proposals saves nothing', !r.calls.includes('control:save-proposals'))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'retro'], tasks: [task('a')] },
+    {
+      retro: () => {
+        throw new Error('subagent completed without calling StructuredOutput')
+      },
+    },
+  )
+  check('a retro that fails leaves the run its result', Boolean(r.out) && r.out.retro === null && r.logs.some((m) => /retro failed/.test(m)))
+}
+
 if (failures.length) {
   console.error(`${failures.length} dry-run check(s) failed.`)
   process.exit(1)

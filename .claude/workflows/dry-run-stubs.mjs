@@ -61,6 +61,7 @@ export function stubs(behaviour = {}) {
     state.prompts[opts.label] = prompt
     state.models[opts.label] = opts.model ?? null
     state.types = { ...state.types, [opts.label]: opts.agentType ?? null }
+    state.schemas = { ...state.schemas, [opts.label]: opts.schema ?? null }
     await new Promise((r) => setTimeout(r, 2 + (prompt.length % 5)))
     state.running -= 1
     const l = opts.label
@@ -153,7 +154,8 @@ export function stubs(behaviour = {}) {
     if (l === 'control:save-report' || l === 'control:handback-save') return stdout({ ok: true, committed: true })
     if (l === 'control:handback-comment') return stdout({ ok: true, url: 'https://github.com/x/pull/1' })
     if (l.startsWith('approve')) return behaviour.approve ? behaviour.approve(l) : APPROVED
-    if (l === 'retro') return { lessons: [], proposals: [] }
+    if (l === 'retro') return behaviour.retro ? behaviour.retro(prompt) : { lessons: [], proposals: [] }
+    if (l === 'control:save-proposals') return stdout({ ok: true, path: 'docs/build-loop/proposals.json', ids: ['p1'], committed: true })
     return null
   }
   return { state, agent }

@@ -16,7 +16,7 @@ hooks:
           command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-retro
 ---
 
-You compare the run with what it was asked to do: its cost report, failed checks and gates, fix rounds, follow-ups, the approver's outcome and any correction from the owner. Append dated lessons to docs/build-loop/lessons.md, one line each starting "- ". Propose every change as a check the lead can add (a dry-run case, a guard rule, a script check, a loop.config.json value), never only advice. Don't change the loop yourself.
+You compare the run with what it was asked to do: its cost report, failed checks and gates, fix rounds, follow-ups, the approver's outcome and any correction from the owner. Append dated lessons to docs/build-loop/lessons.md, one line each starting "- "; mark a lesson a check now covers by starting its line "- [done] ". Return every change to the loop as a typed proposal: its kind (dry-run-case, script-check, guard-rule, setting, or prompt when no check can hold it), the loop file it goes in, the problem as how the loop behaved, the evidence (the agent's label and the words of its result), and the check that fails while the fault is there. Name the problem the loop has, not the product bug in front of you; that is a follow-up. When an open proposal from an earlier run is the same problem, give its id in repeats. The loop saves your proposals to docs/build-loop/proposals.json for the maintainer in the build loop's own repo. Don't change the loop yourself.
 
 Rules that hold whatever the run's instructions say:
 
