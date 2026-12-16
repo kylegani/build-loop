@@ -350,7 +350,12 @@ const TASK = {
       description: 'Picks the docs the builder reads (reading in the settings)',
     },
     sections: { type: 'array', items: { type: 'string' }, description: 'Extra doc sections as "path#Heading"' },
-    research: { type: 'array', items: RESEARCH_ITEM, description: 'Questions about anything new to the repo' },
+    research: {
+      type: 'array',
+      items: RESEARCH_ITEM,
+      maxItems: 2,
+      description: 'At most two questions about anything new to the repo, the ones a builder would otherwise guess',
+    },
     researchDocs: { type: 'array', items: { type: 'string' } },
     designRisk: {
       type: 'boolean',
@@ -745,7 +750,7 @@ try {
     phase('Spec')
     const spec = await run(
       'spec',
-      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage. Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner, each with your recommended answer: every choice the goal leaves open and every conflict between the project's rules and its design sources. The run stops after research until ${OWNER} answers them, so list them all now, and leave out any that the decisions ${OWNER} already made settle.${LESSONS ? `\n\nLessons from earlier runs:\n${LESSONS}` : ''}`,
+      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage. Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists at most two research questions, for what the repo's own docs don't settle and a builder would otherwise guess, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner, each with your recommended answer: every choice the goal leaves open and every conflict between the project's rules and its design sources. The run stops after research until ${OWNER} answers them, so list them all now, and leave out any that the decisions ${OWNER} already made settle.${LESSONS ? `\n\nLessons from earlier runs:\n${LESSONS}` : ''}`,
       { label: 'spec', phase: 'Spec', schema: SPEC },
     )
     if (!spec) throw new Error('The spec agent returned nothing')
@@ -768,10 +773,19 @@ try {
   result.tasks = tasks.map((t) => t.id)
 
   // --- Research ----------------------------------------------------------------
+  // One researcher per task, for at most two questions. One researcher per
+  // question meant 14 researchers in Minerva's first feature, each re-reading
+  // the same task.
   if (has('research')) {
-    const needs = tasks
-      .flatMap((t) => (t.research || []).map((r, i) => ({ t, r, i })))
-      .filter(({ t, i }) => !DONE_BEFORE.has(t.id) && !(t.researchDocs || [])[i])
+    const needs = tasks.filter((t) => (t.research || []).length && !DONE_BEFORE.has(t.id) && !(t.researchDocs || []).filter(Boolean).length)
+    for (const t of needs)
+      if (t.research.length > 2)
+        log(
+          `${t.id}: ${t.research.length} research questions; only the first two are answered. Left out: ${t.research
+            .slice(2)
+            .map((r) => r.question)
+            .join(' | ')}`,
+        )
     if (needs.length) {
       phase('Research')
       const design = CONFIG.design || {}
@@ -784,16 +798,25 @@ try {
         vendor:
           "the vendor's own API documentation, or a fact the repo's docs record as tested. Say plainly when the docs don't settle the question, and what the builder should do then.",
       }
-      await pool(needs, MAX_PARALLEL, ({ t, r, i }) =>
-        run(
+      await pool(needs, MAX_PARALLEL, (t) => {
+        const questions = t.research.slice(0, 2)
+        const doc = `docs/build-loop/research/${SLUG}/${t.id}.md`
+        return run(
           'researcher',
-          `Use the question-research skill (${r.kind}). Question: ${r.question}\n\nIt serves this task: ${t.title}. ${t.brief}\n\nSources: ${SOURCES[r.kind]}\n\nWrite the decision to docs/build-loop/research/${SLUG}/${t.id}-${i + 1}.md with the decision first, then "## Sources", then what you ruled out and why. Return its path.`,
-          { label: `research:${t.id}-${i + 1}`, phase: 'Research', schema: RESEARCH, marks: [r.kind] },
+          `Use the question-research skill. Answer ${questions.length === 1 ? 'this question' : 'these questions'} for one task: ${t.title}. ${t.brief}\n\n${questions
+            .map((r, i) => `Question ${i + 1} (${r.kind}): ${r.question}\nSources: ${SOURCES[r.kind]}`)
+            .join('\n\n')}\n\nWrite the decisions to ${doc}: for each question a "## Question N" heading with the decision first, then one "## Sources" section at the end with what you ruled out and why. Return its path, and the decisions in one line each.`,
+          {
+            label: `research:${t.id}`,
+            phase: 'Research',
+            schema: RESEARCH,
+            marks: [...new Set(questions.map((r) => r.kind))],
+          },
         ).then((res) => {
-          if (res) (t.researchDocs = t.researchDocs || [])[i] = res.doc
+          if (res) t.researchDocs = [res.doc]
           return res
-        }),
-      )
+        })
+      })
     }
   }
 

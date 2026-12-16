@@ -5,7 +5,7 @@ description: Answer one research question before building on a guess, from the o
 
 # Research
 
-One question, one write-up, one decision. The decision is what builders read; the sources are there for anyone who needs to check it.
+One task's questions (at most two), one write-up, one decision per question. The decision is what builders read; the sources are there for anyone who needs to check it.
 
 ## By kind
 
@@ -19,10 +19,10 @@ One question, one write-up, one decision. The decision is what builders read; th
 
 ## The write-up
 
-Write it to the path the loop gives you (`docs/build-loop/research/<slug>/<task>-<n>.md`):
+Write it to the path the loop gives you (`docs/build-loop/research/<slug>/<task>.md`). For each question:
 
-1. **Decision**: what to do, specific enough to build from, in a few short paragraphs. For design: the shape, the chosen reference and why, the screen to diff against, and the states.
-2. `## Sources`: each URL, what it says that matters, and the version it applies to. For design: every reference judged, one line each.
+1. `## Question N` and the **decision**: what to do, specific enough to build from, in a few short paragraphs. For design: the shape, the chosen reference and why, the screen to diff against, and the states.
+2. One `## Sources` section at the end, for every question: each URL, what it says that matters, and the version it applies to. For design: every reference judged, one line each.
 3. **Ruled out**: what you considered and why not.
 
 Write in plain words. Never cite a page or screen you didn't open.

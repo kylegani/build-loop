@@ -329,20 +329,40 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
     tasks: [task('a', { research: [{ kind: 'design', question: 'q' }, { kind: 'convention', question: 'q2' }] })],
   })
   check(
-    'each research question is answered before the task builds',
-    r.calls.indexOf('research:a-1') < r.calls.indexOf('build:a') && r.calls.indexOf('research:a-2') < r.calls.indexOf('build:a'),
+    "a task's research questions are answered before it builds",
+    r.calls.indexOf('research:a') > -1 && r.calls.indexOf('research:a') < r.calls.indexOf('build:a'),
   )
   check(
     'framework conventions come from the official docs for the installed version',
-    /official documentation/.test(r.prompts['research:a-2']) && /version this repo has installed/.test(r.prompts['research:a-2']),
+    /official documentation/.test(r.prompts['research:a']) && /version this repo has installed/.test(r.prompts['research:a']),
   )
   check(
     'design research without reference tools falls back to web search',
-    /web search for real, shipped products/.test(r.prompts['research:a-1']),
+    /web search for real, shipped products/.test(r.prompts['research:a']),
   )
   check(
     'a builder reads its research decisions',
-    /--research docs\/build-loop\/research\/x\/a-1\.md,docs\/build-loop\/research\/x\/a-2\.md/.test(r.prompts['build:a']),
+    /--research docs\/build-loop\/research\/x\/a\.md /.test(r.prompts['build:a']),
+  )
+}
+{
+  // 14 research questions in Minerva's first feature meant 14 researchers, each
+  // re-reading the same task (review, DELETE OR MERGE).
+  const research = [
+    { kind: 'convention', question: 'How does the router do redirects?' },
+    { kind: 'vendor', question: 'What does the mail API return on a bounce?' },
+    { kind: 'practice', question: 'How long should a code last?' },
+  ]
+  const r = await runLoop({ goal: 'g', stages: ['research', 'build'], tasks: [task('a', { research })] })
+  const p = r.prompts['research:a'] || ''
+  check(
+    'a task gets one researcher for at most two questions, and the dropped one is logged',
+    r.calls.filter((c) => c.startsWith('research:')).length === 1 &&
+      /router do redirects/.test(p) &&
+      /bounce/.test(p) &&
+      !/How long should a code last/.test(p) &&
+      r.logs.some((m) => /a: 3 research questions; only the first two are answered/.test(m)) &&
+      /--research docs\/build-loop\/research\/x\/a\.md /.test(r.prompts['build:a'] || ''),
   )
 }
 {
@@ -350,7 +370,7 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
     { goal: 'g', stages: ['research'], tasks: [task('a', { research: [{ kind: 'design', question: 'q' }] })] },
     withSettings({ design: { referenceTools: ['mcp__refs__search_screens'] } }),
   )
-  check('design research uses the reference tools the machine has', /mcp__refs__search_screens/.test(r.prompts['research:a-1']))
+  check('design research uses the reference tools the machine has', /mcp__refs__search_screens/.test(r.prompts['research:a']))
 }
 {
   const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [] })
@@ -638,7 +658,7 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
     stages: ['research', 'build', 'verify'],
     tasks: [
       task('screen', { research: [{ kind: 'design', question: 'q' }, { kind: 'convention', question: 'q' }] }),
-      task('service', { ui: false, areas: ['data'], files: ['src/notes/service.ts'] }),
+      task('service', { ui: false, areas: ['data'], files: ['src/notes/service.ts'], research: [{ kind: 'convention', question: 'q' }] }),
       task('charges', { ui: false, areas: ['data'], files: ['src/billing/charge.ts'] }),
     ],
   })
@@ -649,8 +669,8 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
   )
   check('a builder on a risk path runs on Opus', r.models['build:charges'] === 'opus')
   check(
-    'design research runs on Opus, convention research on Sonnet',
-    r.models['research:screen-1'] === 'opus' && r.models['research:screen-2'] === 'sonnet',
+    'research with a design question runs on Opus, convention research alone on Sonnet',
+    r.models['research:screen'] === 'opus' && r.models['research:service'] === 'sonnet',
   )
   check(
     'the UI and access gates run on Opus, the words gate on Sonnet',
@@ -1275,7 +1295,7 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   const r = await runLoop({ goal: 'g' }, { spec })
   check(
     "the spec's open decisions stop the run after research, before anything builds",
-    r.calls.includes('research:a-1') &&
+    r.calls.includes('research:a') &&
       !r.calls.some((c) => /^(build|own|gate|fix|approve|document|retro)/.test(c)) &&
       r.out.decisions.some((d) => d.includes(question)) &&
       r.out.waitingOnOwner === true &&
@@ -1357,7 +1377,7 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
     at('--task') === id &&
       at('--files') === file &&
       at('--sections') === "docs/x.md#It's; here" &&
-      at('--research') === `docs/build-loop/research/x/${id}-1.md` &&
+      at('--research') === `docs/build-loop/research/x/${id}.md` &&
       JSON.stringify(argv(lint)) === JSON.stringify([file]) &&
       !command.includes('\\'),
   )
