@@ -4,6 +4,7 @@
 //
 //   node install.mjs /path/to/your/repo [--force]
 //   node install.mjs /path/to/your/repo --check
+//   node install.mjs --sync /path/to/your/repo
 //
 // Copies the skills, agent types, workflow and scripts, adds the guard hook
 // (for Bash and for every write tool) to the repo's .claude/settings.json,
@@ -11,12 +12,16 @@
 // never overwrites a file that already exists unless --force is given, and
 // lists what it skipped. It records this repo's commit and a sha256 per file
 // in .claude/build-loop.manifest.json; --check lists every file that differs
-// from it, or is missing, and exits 1 when any does. When the settings have
+// from it, or is missing, and exits 1 when any does. --sync sends a fix made
+// in a project's copy home: it copies each changed loop file back into this
+// repo's working tree, merged with what changed here since the install, for
+// review and a pull request. It never commits. When the settings have
 // no rule for them yet, it denies reading the keys files and turns on the
 // operating system sandbox. It writes no settings for the project: open
 // Claude Code in the repo and ask it to set up the build loop.
-import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MANIFEST, loopFileHash, manifestDrift } from './scripts/loop/lib/loop-config.mjs'
@@ -27,8 +32,9 @@ const target = args.find((a) => !a.startsWith('--'))
 const root = target && resolve(target)
 const force = args.includes('--force')
 const check = args.includes('--check')
+const sync = args.includes('--sync')
 if (!root || !existsSync(join(root, '.git'))) {
-  console.error('Usage: node install.mjs /path/to/a/git/repo [--force | --check]')
+  console.error('Usage: node install.mjs /path/to/a/git/repo [--force | --check | --sync]')
   process.exit(1)
 }
 
@@ -47,6 +53,74 @@ if (check) {
   if (missing.length) console.error(`Missing:\n${missing.map((f) => `  ${f}`).join('\n')}`)
   console.error('Make loop changes in the build loop repo and install them again, so every copy stays the same.')
   process.exit(1)
+}
+
+if (sync) {
+  // Sends a fix made in a project's copy back to this repo, the only place
+  // the loop changes. A file this repo hasn't changed since the install is
+  // copied; one it has is merged (git merge-file) against the installed
+  // version. Nothing is committed: the diff is for review and a pull request.
+  const drift = manifestDrift(root)
+  if (!drift) {
+    console.error(`${root} has no ${MANIFEST}, so there is no record of what was installed to compare with. Compare by hand, or install the loop again first.`)
+    process.exit(1)
+  }
+  const { commit, changed, missing } = drift
+  const recorded = JSON.parse(readFileSync(join(root, MANIFEST), 'utf8')).files ?? {}
+  if (missing.length)
+    console.info(`Missing in ${root}, left alone here:\n${missing.map((f) => `  ${f}`).join('\n')}`)
+  if (!changed.length) {
+    console.info(`Nothing to send back: every loop file in ${root} matches the build loop at ${commit}.`)
+    process.exit(0)
+  }
+  const here = (...a) => spawnSync('git', ['-C', HERE, ...a], { encoding: 'utf8' })
+  const dirty = here('status', '--porcelain', '--', ...changed).stdout.trim()
+  if (dirty) {
+    console.error(`These files have uncommitted changes here, so --sync would overwrite them. Commit or move them first:\n${dirty}`)
+    process.exit(1)
+  }
+  // Setup adds the design tools it finds (mcp__...) to an agent's tools line;
+  // they belong to the project, not the loop.
+  const portable = (rel, text) =>
+    /^\.claude\/agents\/.*\.md$/.test(rel)
+      ? text.replace(/^(tools:.*)$/m, (line) => line.split(',').filter((t) => !t.trim().startsWith('mcp__')).join(','))
+      : text
+  const scratch = mkdtempSync(join(tmpdir(), 'loop-sync-'))
+  const copied = []
+  const merged = []
+  const conflicts = []
+  for (const rel of changed) {
+    const theirs = portable(rel, readFileSync(join(root, rel), 'utf8'))
+    const dest = join(HERE, rel)
+    if (!existsSync(dest) || loopFileHash(HERE, rel) === recorded[rel]) {
+      mkdirSync(dirname(dest), { recursive: true })
+      writeFileSync(dest, theirs)
+      copied.push(rel)
+      continue
+    }
+    const base = commit ? here('show', `${commit}:${rel}`) : null
+    if (!base || base.status !== 0) {
+      conflicts.push(`${rel} (changed here since the install, and the installed version ${commit ?? '(unknown)'} isn't in this repo to merge against)`)
+      continue
+    }
+    const basePath = join(scratch, 'base')
+    const theirsPath = join(scratch, 'theirs')
+    writeFileSync(basePath, base.stdout)
+    writeFileSync(theirsPath, theirs)
+    const r = spawnSync('git', ['merge-file', '-L', 'build loop', '-L', `installed ${commit.slice(0, 12)}`, '-L', 'project', dest, basePath, theirsPath], {
+      encoding: 'utf8',
+    })
+    if (r.status === 0) merged.push(rel)
+    else conflicts.push(`${rel} (merged with conflict markers)`)
+  }
+  rmSync(scratch, { recursive: true, force: true })
+  if (copied.length) console.info(`Copied from ${root}:\n${copied.map((f) => `  ${f}`).join('\n')}`)
+  if (merged.length) console.info(`Merged with what changed here since ${commit}:\n${merged.map((f) => `  ${f}`).join('\n')}`)
+  if (conflicts.length) console.error(`Resolve by hand:\n${conflicts.map((f) => `  ${f}`).join('\n')}`)
+  console.info(
+    `\nNothing was committed. Review the change with git diff, run node scripts/loop/self-check.mjs, and open a pull request here. Once it is merged, install the loop into ${root} again.`,
+  )
+  process.exit(conflicts.length ? 1 : 0)
 }
 
 const SOURCES = [
