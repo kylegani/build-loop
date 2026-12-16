@@ -33,12 +33,12 @@
   "strongWhen": {
     "builder": ["ui", "designRisk", "auth", "api", "risk"],
     "researcher": ["design"],
-    "gate": ["ui", "security", "preview"]
+    "gate": ["ui", "access", "preview"]
   },
-  "modelsWhy": "The cheapest model each role's work allows. Haiku only relays script output. Sonnet runs checks and commits, writes the retro, reads official docs, builds tasks with no screen, access, API or risky path, and runs the gates that read logs and docs. Opus takes the judgement: the spec, readiness reviews, the security and UI gates, design previews and design research, fixers, the approver, and any builder whose task has a screen, a design risk, auth, the API or a risky path. A builder that returns nothing or stops part way is retried on the strong model. The owner (the owner flow) runs on Opus, because it builds, tests and commits a task on its own judgement. The cost report records each agent's model, so the retro can move a role up when its first-pass findings rise.",
+  "modelsWhy": "The cheapest model each role's work allows. Haiku only relays script output. Sonnet runs checks and commits, writes the retro, reads official docs, builds tasks with no screen, access, API or risky path, and runs the tests and words gates. Opus takes the judgement: the spec, reviews, the access and UI gates, design previews and design research, fixers, the approver, and any builder whose task has a screen, a design risk, auth, the API or a risky path. A builder that returns nothing or stops part way is retried on the strong model. The owner (the owner flow) runs on Opus, because it builds, tests and commits a task on its own judgement. The cost report records each agent's model, so the retro can move a role up when its first-pass findings rise.",
 
   "flow": "waves",
-  "flowWhy": "How the Build, Verify and Fix stages work when a run passes no args.flow. \"waves\": a builder per task that can't run the heavy checks, an integrator per wave, seven gates, a few fixers. \"owner\": one owner per task, in dependency order within each group of connected tasks, writes the tests first, runs the checks and commits; a fresh reviewer reads each group cold; one review gate takes the place of readiness, copy and docs; one fixer. Run both on real changes and compare tokens per merged change, CI passing first time, hand-backs and wall-clock time (cost.md and costs.json record the flow), then make the winner the default.",
+  "flowWhy": "How the Build, Verify and Fix stages work when a run passes no args.flow. \"waves\": a builder per task that can't run the heavy checks, an integrator per wave, a few fixers. \"owner\": one owner per task, in dependency order within each group of connected tasks, writes the tests first, runs the checks and commits; a fresh reviewer reads each group cold; one fixer. Both flows run the same four gates (tests, ui, access, words). Run both on real changes and compare tokens per merged change, CI passing first time, hand-backs and wall-clock time (cost.md and costs.json record the flow), then make the winner the default.",
 
   "maxParallel": 2,
   "maxParallelWhy": "Agents at once. More than this runs through a usage allowance before any of them reports.",
@@ -81,7 +81,7 @@
   "projectDocs": [],
   "projectDocsWhy": "The repo's own rules (CLAUDE.md, AGENTS.md, CONTRIBUTING.md, architecture notes). Every agent treats them as the law.",
   "writingGuide": null,
-  "writingGuideWhy": "The repo's guide for words people read, if it has one. The copy gate judges against it.",
+  "writingGuideWhy": "The repo's guide for words people read, if it has one. The words gate judges against it.",
   "readiness": "docs/build-loop/readiness.md",
   "readinessWhy": "The bar every change is held to. Setup writes it from the template, cut to this stack.",
   "reading": {},

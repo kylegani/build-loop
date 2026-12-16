@@ -111,7 +111,7 @@ function stubs(behaviour = {}) {
     if (l === 'control:risk') return stdout({ ok: true, reasons: behaviour.risk ?? [] })
     // The commit the gates judged without CI, and the files commits since then
     // touched (git prints names, not JSON).
-    if (/^control:head-r\d+$/.test(l)) return { stdout: '0123456789abcdef0123456789abcdef01234567\n' }
+    if (/^control:head-(r\d+|gates)$/.test(l)) return { stdout: '0123456789abcdef0123456789abcdef01234567\n' }
     if (/^control:touched-r\d+$/.test(l)) return { stdout: `${(behaviour.touched ?? ['src/x.ts']).join('\n')}\n[exited with code 0]` }
     if (l.startsWith('recheck:')) {
       rechecks[l] = (rechecks[l] ?? 0) + 1
@@ -208,7 +208,7 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
   check('never more than 2 agents at once', r.peak <= 2)
   check('e builds after a to d', r.calls.indexOf('build:e') > r.calls.indexOf('build:d'))
   check('teardown runs', r.calls.includes('control:finish'))
-  check('readiness reviewers run', r.calls.includes('gate:readiness-scale') && r.calls.includes('gate:readiness-access'))
+  check('the access gate runs', r.calls.includes('gate:access'))
   check(
     'every wave is checked and committed by an integrator',
     r.calls.filter((c) => c.startsWith('integrate:wave-')).length >= 2 && /commit/.test(r.prompts['integrate:wave-1']),
@@ -239,8 +239,8 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
 {
   const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a', { areas: ['api'], ui: false })] })
   check(
-    "the api gate runs when a task touches the API, and the ui gate doesn't without a screen",
-    r.calls.includes('gate:api') && !r.calls.includes('gate:ui'),
+    "the API checks join the access gate when a task touches the API, and the ui gate doesn't run without a screen",
+    !r.calls.includes('gate:api') && /removed or renamed field/.test(r.prompts['gate:access'] || '') && !r.calls.includes('gate:ui'),
   )
 }
 {
@@ -542,8 +542,8 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
   )
 }
 {
-  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { stuckGate: 'gate:security' })
-  check('a gate still failing after the fix round is handed back by script', /Gate security fails/.test(handback(r)))
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { stuckGate: 'gate:access' })
+  check('a gate still failing after the fix round is handed back by script', /Gate access fails/.test(handback(r)))
 }
 {
   const r = await runLoop(
@@ -654,12 +654,12 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
     r.models['research:screen-1'] === 'opus' && r.models['research:screen-2'] === 'sonnet',
   )
   check(
-    'the UI and security gates run on Opus, the copy gate on Sonnet',
-    r.models['gate:ui'] === 'opus' && r.models['gate:security'] === 'opus' && r.models['gate:copy'] === 'sonnet',
+    'the UI and access gates run on Opus, the words gate on Sonnet',
+    r.models['gate:ui'] === 'opus' && r.models['gate:access'] === 'opus' && r.models['gate:words'] === 'sonnet',
   )
   check(
-    'readiness reviewers run on Opus, integrators on Sonnet',
-    r.models['gate:readiness-access'] === 'opus' && r.models['integrate:wave-1'] === 'sonnet',
+    'integrators run on Sonnet',
+    r.models['integrate:wave-1'] === 'sonnet',
   )
 }
 {
@@ -705,12 +705,7 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
     'an owner writes the tests first, runs the check script and commits',
     /tests .*first/.test(r.prompts['own:a']) && /checks\.mjs --base origin\/develop/.test(r.prompts['own:a']) && /Commit it/.test(r.prompts['own:a']),
   )
-  check(
-    'the owner flow runs one review gate in place of readiness, copy and docs',
-    r.calls.includes('gate:review') && !r.calls.some((l) => /^gate:(readiness|copy|docs)/.test(l)),
-  )
-  check('security still runs in the owner flow', r.calls.includes('gate:security'))
-  check('owners and the review gate run on Opus', r.models['own:a'] === 'opus' && r.models['gate:review'] === 'opus')
+  check('owners run on Opus', r.models['own:a'] === 'opus')
 }
 {
   const r = await runLoop({ goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('a', { ui: false })] }, { reviewFinds: true })
@@ -751,7 +746,7 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
   check('the flow setting picks the flow when a run passes none', r.calls.includes('own:a') && !r.calls.includes('build:a'))
 }
 {
-  const r = await runLoop({ goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a', { ui: false })] }, { failGate: 'gate:review' })
+  const r = await runLoop({ goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a', { ui: false })] }, { failGate: 'gate:access' })
   check('the owner flow fixes with one fixer', r.calls.includes('fix:r1-1') && !r.calls.includes('fix:r1-2'))
 }
 
@@ -789,7 +784,7 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
   check(
     'args.base moves every diff, the checks and the risk check off the base branch',
     /--base abc123/.test(r.prompts['control:checks']) &&
-      /git diff abc123\.\.\.HEAD/.test(r.prompts['gate:security']) &&
+      /git diff abc123\.\.\.HEAD/.test(r.prompts['gate:access']) &&
       /risk --slug change --base abc123/.test(r.prompts['control:risk']),
   )
 }
@@ -935,12 +930,12 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   const minors = Array.from({ length: 8 }, (_, i) => minor(`wordy line ${i + 1}`))
   const r = await runLoop(
     { goal: 'g', stages: ['build', 'verify', 'document'], tasks: [task('a')] },
-    { gates: { 'gate:copy': { pass: false, findings: minors } } },
+    { gates: { 'gate:words': { pass: false, findings: minors } } },
   )
   check(
     'a gate with only minor findings passes, and its minors are listed in the result and the report',
     !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) &&
-      r.out.gates.find((g) => g.gate === 'copy').pass === true &&
+      r.out.gates.find((g) => g.gate === 'words').pass === true &&
       r.out.minor.length === 8 &&
       /wordy line 8/.test(r.prompts.document),
   )
@@ -948,17 +943,17 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
 {
   const r = await runLoop(
     { goal: 'g', stages: VERIFY, tasks: [task('a')] },
-    { gates: { 'gate:security': { pass: true, findings: [major('no rate limit')] } } },
+    { gates: { 'gate:access': { pass: true, findings: [major('no rate limit')] } } },
   )
   check(
     'a gate that says it passed but lists a major finding fails',
-    r.calls.includes('fix:plan-r1') && r.calls.includes('recheck:security'),
+    r.calls.includes('fix:plan-r1') && r.calls.includes('recheck:access'),
   )
 }
 {
   const r = await runLoop(
     { goal: 'g', stages: VERIFY, tasks: [task('a')] },
-    { gates: { 'gate:readiness-scale': { pass: false, findings: [], summary: 'not sure' } } },
+    { gates: { 'gate:words': { pass: false, findings: [], summary: 'not sure' } } },
   )
   check(
     'a gate that says it failed with no finding passes, gets no empty recheck, and its summary is kept',
@@ -972,7 +967,7 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
     {
       gates: {
         'gate:ui': { pass: false, findings: [major('code field cut off'), minor('tight spacing')] },
-        'gate:copy': { pass: false, findings: [major('code field cut off'), major('wrong owner', 'src/y.ts:9', 'blocker')] },
+        'gate:words': { pass: false, findings: [major('code field cut off'), major('wrong owner', 'src/y.ts:9', 'blocker')] },
       },
       // The settings allow a second round, so keep the first round's plan.
       plan: (prompt) => {
@@ -1035,8 +1030,9 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
     { failGate: 'gate:ui', ...withSettings({ ci: { provider: 'none' } }) },
   )
   check(
-    "with CI off, the fix round asks git for the gate's commit and checks the cited files against it",
-    r.calls.indexOf('control:head-r1') < r.calls.indexOf('fix:r1-1') &&
+    "with CI off, the loop asks git for the gates' commit before they start, and the fix round checks the cited files against it",
+    r.calls.indexOf('control:head-gates') > -1 &&
+      r.calls.indexOf('control:head-gates') < r.calls.findIndex((c) => c.startsWith('gate:')) &&
       /0123456789abcdef0123456789abcdef01234567\.\.HEAD/.test(r.prompts['control:touched-r1'] || '') &&
       r.calls.includes('recheck:ui'),
   )
@@ -1116,6 +1112,83 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
       /returned nothing/.test(tests.summary) &&
       !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) &&
       /Gate tests fails: .*returned nothing/.test(handback(r)),
+  )
+}
+
+// --- Four gates ----------------------------------------------------------------------
+{
+  // Seven gates repeated each other: security and readiness-access read the same
+  // files and reported the same fault, and copy and docs both flagged the run's
+  // own report (review, finding 5).
+  const gatesOf = (r) => r.calls.filter((c) => c.startsWith('gate:')).sort()
+  const plain = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] })
+  const data = await runLoop({
+    goal: 'g',
+    stages: VERIFY,
+    tasks: [task('a'), task('b', { ui: false, areas: ['data'], files: ['src/db/queries.ts'] }), task('c', { ui: false, areas: ['api'] })],
+  })
+  check(
+    'the waves flow runs four gates: access, words, ui and tests',
+    JSON.stringify(gatesOf(plain)) === JSON.stringify(['gate:access', 'gate:tests', 'gate:ui', 'gate:words']) &&
+      JSON.stringify(gatesOf(data)) === JSON.stringify(['gate:access', 'gate:tests', 'gate:ui', 'gate:words']),
+  )
+  const access = data.prompts['gate:access'] || ''
+  check(
+    'the access gate does security and access, and the scale and API checks when tasks touch queries or the API',
+    /security-check skill/.test(access) &&
+      /another account or tenant/.test(access) &&
+      /data-at-scale lens/.test(access) &&
+      /indexes/.test(access) &&
+      /\(b, c\)/.test(access) &&
+      /removed or renamed field/.test(access) &&
+      /\[scale\]/.test(access) &&
+      !/data-at-scale lens|removed or renamed field/.test(plain.prompts['gate:access'] || ''),
+  )
+  const words = plain.prompts['gate:words'] || ''
+  check('the words gate checks copy and docs', /vague or inflated wording/.test(words) && /convention this run set/.test(words))
+  check(
+    'access and ui run on the strong model, words and tests on the cheaper one',
+    plain.models['gate:access'] === 'opus' &&
+      plain.models['gate:ui'] === 'opus' &&
+      plain.models['gate:words'] === 'sonnet' &&
+      plain.models['gate:tests'] === 'sonnet',
+  )
+  check(
+    "every gate leaves docs/build-loop/ out, because the Document stage rewrites the run's report",
+    ['gate:access', 'gate:words', 'gate:ui', 'gate:tests'].every((l) => /':\(exclude\)docs\/build-loop'/.test(plain.prompts[l] || '')),
+  )
+  const owner = await runLoop({ goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a')] })
+  check(
+    'the owner flow runs the same four gates',
+    JSON.stringify(gatesOf(owner)) === JSON.stringify(['gate:access', 'gate:tests', 'gate:ui', 'gate:words']),
+  )
+  const old = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')], gates: ['security', 'copy', 'docs', 'readiness'] })
+  check('old gate names in args.gates run the gate that took them over', JSON.stringify(gatesOf(old)) === JSON.stringify(['gate:access', 'gate:words']))
+}
+{
+  // Gates in passes two to four read 49.0M of the 63.5M recorded for gates,
+  // re-reading the whole feature each time (review, finding 5).
+  const earlier = {
+    access: { sha: 'abc1234', pass: false, findings: ['[major] src/x.ts:4: no rate limit on the code form'] },
+    copy: { sha: 'abc1234', pass: true, findings: ['[minor] app/copy.tsx:3: wordy'] },
+  }
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { start: { ...START, gates: earlier } })
+  const access = r.prompts['gate:access'] || ''
+  const words = r.prompts['gate:words'] || ''
+  const saved = r.prompts['control:state-verify'] || ''
+  check(
+    'on a later pass each gate gets its own earlier findings and only the diff since the last gated commit',
+    /git diff abc1234\.\.\.HEAD/.test(access) &&
+      /no rate limit on the code form/.test(access) &&
+      /git diff abc1234\.\.\.HEAD/.test(words) &&
+      /wordy/.test(words) &&
+      !/no rate limit/.test(words) &&
+      !/abc1234/.test(r.prompts['gate:ui'] || '') &&
+      /merge-base --is-ancestor abc1234 HEAD/.test(access),
+  )
+  check(
+    'the gated commit and each gate verdict are saved for the next pass',
+    /"gates":\{/.test(saved) && /"access":\{"sha":"c1"/.test(saved),
   )
 }
 

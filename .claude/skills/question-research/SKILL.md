@@ -15,7 +15,7 @@ One question, one write-up, one decision. The decision is what builders read; th
 
 **practice**: web search. Every claim names its source. Prefer standards bodies (W3C, IETF, OWASP), the maintainers of the tools involved, and engineering writing from teams that run the thing at scale. Two sources that agree beat one that sounds sure.
 
-**vendor**: the vendor's own API documentation, or a fact the repo's docs record as tested. Say plainly when the docs don't settle the question, and what the builder should do then (usually: make the code safe whichever way it goes, and say what the security gate should check).
+**vendor**: the vendor's own API documentation, or a fact the repo's docs record as tested. Say plainly when the docs don't settle the question, and what the builder should do then (usually: make the code safe whichever way it goes, and say what the access gate should check).
 
 ## The write-up
 

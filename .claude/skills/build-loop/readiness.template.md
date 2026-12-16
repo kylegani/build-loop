@@ -1,6 +1,6 @@
 # Readiness
 
-The bar every change is held to before it merges. The build loop's spec answers it for each task, its two readiness reviewers check each run against it, and its audit mode checks the whole repo against it. Each rule should point at where the project already writes it down; this file only collects them.
+The bar every change is held to before it merges. The build loop's spec answers it for each task, its access gate checks each run against it, and its audit mode checks the whole repo against it. Each rule should point at where the project already writes it down; this file only collects them.
 
 Setup: cut this to the project. Delete what doesn't apply, add what the project's own docs require, and replace each "(where)" with the doc and heading that holds the rule.
 

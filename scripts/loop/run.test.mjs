@@ -60,6 +60,19 @@ describe('run.mjs state', () => {
   })
 })
 
+describe('run.mjs state, gate records', () => {
+  it("keeps each gate's last verdict and commit, merged gate by gate", () => {
+    const r = repo()
+    const first = { gates: { access: { sha: 'abc1234', pass: false, findings: ['[major] a.ts:1: open'] }, words: { sha: 'abc1234', pass: true, findings: [] } } }
+    r.run('run.mjs', ['state', '--slug', 's', '--json', JSON.stringify(first)])
+    const result = r.run('run.mjs', ['state', '--slug', 's', '--json', JSON.stringify({ gates: { access: { sha: 'def5678', pass: true, findings: [] } } })])
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    const state = JSON.parse(readFileSync(join(r.root, 'docs/build-loop/runs/s/state.json'), 'utf8'))
+    assert.equal(state.gates.access.sha, 'def5678')
+    assert.equal(state.gates.words.sha, 'abc1234')
+  })
+})
+
 describe('run.mjs save', () => {
   it('refuses a payload whose sha256 differs', () => {
     const r = repo()
