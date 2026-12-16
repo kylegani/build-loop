@@ -63,7 +63,11 @@ function stubs(behaviour = {}) {
     const l = opts.label
     const stdout = (value) => ({ stdout: JSON.stringify(value) })
     if (l === 'control:start') return stdout(behaviour.start ?? START)
-    if (l.startsWith('control:state')) return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave) })
+    if (l.startsWith('control:state')) {
+      state.types = { ...state.types, [l]: opts.agentType ?? null }
+      if (behaviour.stateThrows) throw new Error('subagent completed without calling StructuredOutput')
+      return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave) })
+    }
     if (l === 'control:finish') return stdout({ ok: true, killed: [] })
     if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
     if (l.startsWith('control:checks')) {
@@ -111,7 +115,8 @@ function stubs(behaviour = {}) {
       }
     if (l.startsWith('integrate')) return { gate: 'checks', pass: true, summary: 'ok', findings: [] }
     if (l.startsWith('fix')) return { fixed: [], notFixed: [], changedFiles: [] }
-    if (l === 'document') return { recorded: [], reportPath: 'r', report: 'r' }
+    if (l === 'document') return { recorded: [], reportPath: 'r', report: behaviour.reportText ?? 'r' }
+    if (l === 'control:save-report') return stdout({ ok: true, committed: true })
     if (l.startsWith('approve')) return behaviour.approve ? behaviour.approve(l) : APPROVED
     if (l === 'retro') return { lessons: [], proposals: [] }
     return null
@@ -659,6 +664,16 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   )
 }
 {
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', ...VERIFY] },
+    { savedTasks: [task('a'), task('b')], start: { ...START, done: ['a', 'b'] } },
+  )
+  check(
+    'a rerun whose saved tasks were all done goes on to verify instead of stopping with nothing to build',
+    !r.error && r.calls.includes('load-tasks') && !r.calls.includes('build:a') && r.calls.some((c) => c.startsWith('gate:')),
+  )
+}
+{
   const r = await runLoop({ goal: 'g', stages: ['spec'] })
   check('the spec stage is told to save the task graph', /tasks\.json/.test(r.prompts.spec || ''))
 }
@@ -705,6 +720,102 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   check(
     'agents are pointed at the code graph only when the preflight found one',
     !/graphify/.test(off.prompts['build:a']) && /graphify affected/.test(on.prompts['build:a']),
+  )
+}
+{
+  // The categories run (22 Nov 2026) set builderChecks as objects, and the
+  // builder prompt called .replace on each one, so no builder ever started.
+  const checks = [
+    { name: 'lint', command: 'lint {files}', files: '\\.(ts|tsx)$' },
+    { name: 'tests', command: 'test {files}', files: '^app/' },
+    'fmt {files}',
+  ]
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { files: ['drizzle/', 'app/x.ts', 'e2e/y.ts'] })] },
+    withSettings({ builderChecks: checks }),
+  )
+  const p = r.prompts['build:a'] || ''
+  check(
+    'builder checks given as objects run on the files that match their pattern',
+    r.calls.includes('build:a') &&
+      p.includes('`lint app/x.ts e2e/y.ts`') &&
+      p.includes('`test app/x.ts`') &&
+      p.includes('`fmt drizzle/ app/x.ts e2e/y.ts`') &&
+      !p.includes('[object Object]'),
+  )
+  const owner = await runLoop(
+    { goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('a', { files: ['app/x.ts'] })] },
+    withSettings({ builderChecks: checks }),
+  )
+  check('the owner flow takes builder checks given as objects', /`test app\/x\.ts`/.test(owner.prompts['own:a'] || ''))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a'), task('b', { dependsOn: ['a'] })] },
+    {
+      build: {
+        a: () => {
+          throw new Error('agent refused')
+        },
+      },
+    },
+  )
+  check(
+    'a builder that throws blocks its task with the error as the reason',
+    r.logs.some((m) => /a: The builder could not start: agent refused/.test(m)) &&
+      r.out.notDone.some((n) => /^a \(blocked: The builder could not start: agent refused\)$/.test(n)),
+  )
+}
+{
+  const r = await runLoop({
+    goal: 'g',
+    stages: ['build'],
+    tasks: [task('a'), task('b', { dependsOn: ['a'], brief: "I couldn't place 4, so they go under Other spending" })],
+  })
+  const p = r.prompts['control:state-1'] || ''
+  const command = p.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs state')) || ''
+  check(
+    'the run state goes through a file in .loop/, so the shell command holds no quotes or backslashes',
+    /^node scripts\/loop\/run\.mjs state --slug \S+ --json-file \.loop\/state-1\.json$/.test(command) &&
+      /Write tool/.test(p) &&
+      /\{.*couldn't place.*\}/.test(p),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'document'], tasks: [task('a'), task('b', { dependsOn: ['a'] })] },
+    { stateThrows: true, ...withSettings({ useAgentTypes: true }) },
+  )
+  check(
+    'a runner that throws on saving the state is logged and the run carries on',
+    !r.error && r.calls.includes('build:b') && r.calls.includes('document') && r.logs.some((m) => /runner for "state-1" failed/.test(m)),
+  )
+  // A state save once ran as a general agent to get the Write tool, which also
+  // took it out of loop-runner's guard hook (review, 22 Nov 2026).
+  check(
+    'a state save keeps the loop-runner agent type, so the guard hook still applies',
+    r.types && r.types['control:state-1'] === 'loop-runner',
+  )
+  check(
+    'a state save that fails is logged with its reason',
+    r.logs.some((m) => /The run state was not saved \(state-1\)/.test(m)),
+  )
+}
+{
+  // The categories run's report was refused when the Document agent wrote it, so the old one stayed.
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'verify', 'document'], tasks: [task('a')] },
+    { reportText: "# Report\nI couldn't place 2 rows." },
+  )
+  const p = r.prompts['control:save-report'] || ''
+  const ciAfter = r.calls.findIndex((c, i) => i > r.calls.indexOf('control:save-report') && /^control:document-ci-/.test(c))
+  check(
+    "the loop saves and commits the Document agent's report through a .loop/ file, before CI runs again",
+    /run\.mjs save --slug \S+ --name report\.md --json-file \.loop\/report\.json --commit/.test(p) &&
+      p.includes(JSON.stringify({ text: "# Report\nI couldn't place 2 rows." })) &&
+      /don't write that file yourself/.test(r.prompts.document) &&
+      r.calls.indexOf('control:save-report') > r.calls.indexOf('document') &&
+      ciAfter > -1,
   )
 }
 

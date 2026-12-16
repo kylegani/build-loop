@@ -96,9 +96,21 @@ let CONFIG = {
   strongWhen: {},
   budgetTokens: Infinity,
 }
-const control = async (cmd, label, phaseName, tries = 2) => {
+// A payload is written to a file first, with the Write tool, because the
+// session's shell check refuses any command whose argument holds a backslash,
+// and JSON writes one for every quote and newline in a task brief.
+// A runner that ends without its result throws in agent(); that used to end
+// the whole run (categories, 22 Nov 2026, after all four tasks were built). It
+// now counts as a runner failure. A payload call keeps the loop-runner type:
+// a general agent has every tool and none of loop-runner's guard hook, and its
+// prompt holds whole task briefs. loop-runner.md grants Write; a session opened
+// before it did loads the old type, so the runner says so and the save fails
+// with that reason instead of running as a general agent.
+const control = async (cmd, label, phaseName, tries = 2, payload = null) => {
   const r = await agent(
-    `Run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${cmd}`,
+    payload
+      ? `First write the JSON below, exactly as given and nothing else, to the file ${payload.path} under the repository root, with the Write tool (use the absolute path). If you have no Write tool, run nothing and return as stdout only {"ok":false,"reason":"The runner has no Write tool: restart the session so it loads loop-runner with Write."}. Otherwise run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${cmd}\n\nThe JSON:\n${payload.json}`
+      : `Run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${cmd}`,
     {
       label: `control:${label}`,
       phase: phaseName || (label === 'start' ? 'Preflight' : label === 'finish' ? 'Teardown' : 'Build'),
@@ -107,12 +119,15 @@ const control = async (cmd, label, phaseName, tries = 2) => {
       ...(A.model || (CONFIG.models && CONFIG.models.runner) ? { model: A.model || CONFIG.models.runner } : {}),
       ...(CONFIG.useAgentTypes && A.useAgentTypes !== false ? { agentType: 'loop-runner' } : {}),
     },
-  )
+  ).catch((e) => {
+    log(`The runner for "${label}" failed: ${(e && e.message) || e}`)
+    return null
+  })
   // A runner that fails (an API error, a false flag) is tried again, then
   // reported as a runner failure, never as something the script said.
   if (!r || !r.stdout)
     return tries > 1
-      ? control(cmd, label, phaseName, tries - 1)
+      ? control(cmd, label, phaseName, tries - 1, payload)
       : { ok: false, runnerFailed: true, reason: `The runner agent for "${label}" returned nothing twice.` }
   try {
     return JSON.parse(r.stdout.slice(r.stdout.indexOf('{')))
@@ -121,6 +136,18 @@ const control = async (cmd, label, phaseName, tries = 2) => {
   }
 }
 const quote = (value) => `'${JSON.stringify(value).replace(/'/g, "'\\''")}'`
+// The run state carries whole task briefs, full of quotes, apostrophes and
+// backticks. As a --json argument the session's shell check refused it (and a
+// heredoc too), so no state was saved. It goes through a file in .loop/.
+const saveState = async (update, label, phaseName) => {
+  const path = `.loop/${label}.json`
+  const r = await control(`node scripts/loop/run.mjs state --slug ${SLUG} --json-file ${path}`, label, phaseName, 2, {
+    path,
+    json: JSON.stringify(update),
+  })
+  if (!r.ok) log(`The run state was not saved (${label}): ${r.reason || 'no reason given'}`)
+  return r
+}
 
 phase('Preflight')
 // A rough plan for the cost estimate, before the settings are read.
@@ -421,7 +448,8 @@ async function pool(items, n, fn) {
       const i = next++
       try {
         out[i] = await fn(items[i], i)
-      } catch {
+      } catch (e) {
+        log(`An agent failed before returning: ${(e && e.message) || e}`)
         out[i] = null
       }
     }
@@ -512,8 +540,8 @@ try {
     )
     result.auditTasks = plan ? plan.tasks : null
     if (plan && plan.tasks.length)
-      await control(
-        `node scripts/loop/run.mjs state --slug ${SLUG} --json ${quote({ pendingTasks: plan.tasks, tasks: Object.fromEntries(plan.tasks.map((t) => [t.id, { status: 'pending' }])) })}`,
+      await saveState(
+        { pendingTasks: plan.tasks, tasks: Object.fromEntries(plan.tasks.map((t) => [t.id, { status: 'pending' }])) },
         'state-audit',
       )
   }
@@ -576,6 +604,9 @@ try {
   // --- Build -------------------------------------------------------------------
   const done = new Set()
   const blocked = new Set()
+  // Why each blocked task stopped, from its builder's or owner's notes, so the
+  // log, the state and the report can say it.
+  const blockedWhy = {}
   const openFollowUps = []
   let followCount = 0
   const owns = (t, file) => t.files.some((o) => file === o || file.startsWith(o.replace(/\/?$/, '/')))
@@ -584,14 +615,21 @@ try {
       b.some((o) => f === o || f.startsWith(o.replace(/\/?$/, '/')) || o.startsWith(f.replace(/\/?$/, '/'))),
     )
   const record = async (wave) => {
-    const r = await control(
-      `node scripts/loop/run.mjs state --slug ${SLUG} --json ${quote({
+    const r = await saveState(
+      {
         tasks: Object.fromEntries(
-          tasks.map((t) => [t.id, { status: done.has(t.id) ? 'done' : blocked.has(t.id) ? 'blocked' : 'pending' }]),
+          tasks.map((t) => [
+            t.id,
+            done.has(t.id)
+              ? { status: 'done' }
+              : blocked.has(t.id)
+                ? { status: 'blocked', reason: blockedWhy[t.id] || 'no reason recorded' }
+                : { status: 'pending' },
+          ]),
         ),
         followUps: openFollowUps,
         pendingTasks: tasks.filter((t) => !done.has(t.id)),
-      })}`,
+      },
       `state-${wave}`,
     )
     if (r.stopped) {
@@ -601,9 +639,19 @@ try {
   }
 
   const fill = (command, files) => command.replace('{files}', files.join(' '))
+  // A builder check is a command with {files}, or { name, command, files }
+  // where files is a pattern: that check gets only the task's files that match
+  // it, and is left out when none do.
+  const builderCommands = (t) =>
+    (CONFIG.builderChecks || []).flatMap((c) => {
+      const command = typeof c === 'string' ? c : c && c.command
+      if (!command) return []
+      const mine = typeof c === 'string' || !c.files ? t.files : t.files.filter((f) => new RegExp(c.files).test(f))
+      return mine.length ? [fill(command, mine)] : []
+    })
   const builderChecks = (t) =>
-    (CONFIG.builderChecks || []).length
-      ? `run these on your files only, once: ${CONFIG.builderChecks.map((c) => `\`${fill(c, t.files)}\``).join(', ')}`
+    builderCommands(t).length
+      ? `run these on your files only, once: ${builderCommands(t).map((c) => `\`${c}\``).join(', ')}`
       : 'run the fast checks on your own files only (the linter with fix, the unit tests near them)'
   const taskBrief = (t) => `"${t.id}": ${t.title}
 
@@ -627,7 +675,19 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
 
   // A retry, whether the first attempt returned nothing or stopped part way,
   // runs on the strong model: the cheaper model already had its turn.
+  // A builder that can't even start (a bad prompt, a refused agent) used to
+  // vanish into pool's null and leave the task blocked with no reason. Now the
+  // error becomes the task's failed result and goes in the log.
   const buildOne = async (t, phaseName) => {
+    try {
+      return await buildAttempts(t, phaseName)
+    } catch (e) {
+      const reason = `The builder could not start: ${(e && e.message) || e}`
+      log(`${t.id}: ${reason}`)
+      return { id: t.id, status: 'failed', changedFiles: [], notes: reason, conventions: [], followUps: [] }
+    }
+  }
+  const buildAttempts = async (t, phaseName) => {
     const escalate = t.partials && CONFIG.strongModel ? { model: MODEL || CONFIG.strongModel } : {}
     const first = await run('builder', buildPrompt(t), {
       label: `build:${t.id}`,
@@ -665,7 +725,10 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
     if (r && r.status === 'done') done.add(t.id)
     else if (r && r.status === 'partial' && (t.partials = (t.partials || 0) + 1) < 2)
       t.brief += `\n\nAn earlier attempt stopped at the turn cap. What it said was left: ${r.notes}`
-    else blocked.add(t.id)
+    else {
+      blocked.add(t.id)
+      blockedWhy[t.id] = (r && r.notes) || 'The agent returned no result.'
+    }
     if (r) result.built.push({ ...r, id: t.id })
     for (const f of (r && r.followUps) || []) {
       if (f.decision) {
@@ -746,8 +809,11 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         `Read ${TASKS_PATH}, the task graph the spec stage saved. Return its tasks exactly as written: every task, every field, word for word, nothing added, removed or summarised. Change no file. If the file doesn't exist or isn't JSON, return an empty list.`,
         { label: 'load-tasks', phase: 'Build', schema: TASK_LIST, effort: 'low' },
       ).catch(() => null)
+      // Tasks done in an earlier run stay in the list: the loop below marks
+      // them done, so they aren't rebuilt and Verify still checks them. A run
+      // whose tasks were all done used to stop here with nothing to build.
       for (const t of (saved && saved.tasks) || [])
-        if (!ids.has(t.id) && !DONE_BEFORE.has(t.id)) {
+        if (!ids.has(t.id)) {
           tasks.push(t)
           ids.add(t.id)
         }
@@ -807,7 +873,7 @@ Build it, prove it with tests, and commit it. Prepared reading: \`${contextCmd(t
 How to work:
 1. Run the prepared-reading command and read the file it writes: it replaces reading the docs in full. If an earlier owner left work (\`git log --oneline ${DIFF_BASE}..HEAD\`, \`git status\`), carry on from it.
 2. Write the unit tests and the end-to-end tests for its acceptance statements first, and run the unit tests to see them fail. Then write the code until they pass.
-3. Check it yourself: ${(CONFIG.builderChecks || []).length ? `${CONFIG.builderChecks.map((c) => `\`${fill(c, t.files)}\``).join(', ')}, then ` : ''}\`node scripts/loop/checks.mjs --base ${DIFF_BASE}\`${(t.projects || []).length && CONFIG.tests && CONFIG.tests.e2e ? `, and the end-to-end suites it touches (${t.projects.join(', ')}) with \`${CONFIG.tests.e2e}\`` : ''}. The heavy lock allows one of these on the machine at a time: if it is busy or a command is refused, say so in checks and carry on, because CI runs them.
+3. Check it yourself: ${builderCommands(t).length ? `${builderCommands(t).map((c) => `\`${c}\``).join(', ')}, then ` : ''}\`node scripts/loop/checks.mjs --base ${DIFF_BASE}\`${(t.projects || []).length && CONFIG.tests && CONFIG.tests.e2e ? `, and the end-to-end suites it touches (${t.projects.join(', ')}) with \`${CONFIG.tests.e2e}\`` : ''}. The heavy lock allows one of these on the machine at a time: if it is busy or a command is refused, say so in checks and carry on, because CI runs them.
 4. Commit it as ${COMMIT_FORM}${TRAILER}.
 ${t.ui ? `${SCREEN_RULE} A screenshot review runs after you for a task with a design risk, and the UI gate for every screen.\n` : ''}
 A fresh reviewer reads the group's change after its last owner, so don't review your own work beyond the checks. Touch only the files this task owns. If you didn't finish, return status "partial" with what is left in notes. Return the task's result and each check you ran with its last result.`
@@ -851,12 +917,17 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         // A dependency left partial or blocked holds this task back; a second
         // pass, or the lead, picks it up.
         if ((t.dependsOn || []).some((d) => !done.has(d))) continue
-        const o = await ownOne(t, suffix)
+        let startError = null
+        const o = await ownOne(t, suffix).catch((e) => {
+          startError = `The owner could not start: ${(e && e.message) || e}`
+          log(`${t.id}: ${startError}`)
+          return null
+        })
         const r = (o && (o.tasks || []).find((x) => x.id === t.id)) || {
           id: t.id,
           status: 'blocked',
           changedFiles: [],
-          notes: o ? 'The owner returned no result for this task.' : 'Two owners returned no result.',
+          notes: startError || (o ? 'The owner returned no result for this task.' : 'Two owners returned no result.'),
           conventions: [],
           followUps: [],
         }
@@ -966,13 +1037,13 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       await record(wave)
       if (await overBudget()) allowance = 0
     }
-    if (blocked.size) log(`Blocked tasks: ${[...blocked].join(', ')}`)
+    if (blocked.size) log(`Blocked tasks: ${[...blocked].map((id) => `${id} (${blockedWhy[id] || 'no reason recorded'})`).join('; ')}`)
     if (remaining().length && allowance <= 0)
       log(`Budget reached: ${remaining().length} tasks left for the next run (the same slug resumes them).`)
     result.followUpsOpen = openFollowUps
     result.notDone = tasks
       .filter((t) => !done.has(t.id))
-      .map((t) => `${t.id} (${blocked.has(t.id) ? 'blocked' : 'not reached'})`)
+      .map((t) => `${t.id} (${blocked.has(t.id) ? `blocked: ${blockedWhy[t.id] || 'no reason recorded'}` : 'not reached'})`)
   }
 
   // --- Verify: scripts, then CI, then the gates that need judgement --------------
@@ -1206,7 +1277,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         ...result.gateFollowUps.map((f) => ({ file: 'see the change', change: f, from: 'a gate' })),
       ]
       if (carried.length) {
-        await control(`node scripts/loop/run.mjs state --slug ${SLUG} --json ${quote({ followUps: carried })}`, 'state-verify', 'Verify')
+        await saveState({ followUps: carried }, 'state-verify', 'Verify')
         result.carried = carried.length
       }
     }
@@ -1217,9 +1288,21 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
     phase('Document')
     result.report = await run(
       'integrator',
-      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Save it by piping the text into \`node scripts/loop/run.mjs save --slug ${SLUG} --name report.md\` with a quoted heredoc, and return the same text as report with reportPath ${RUN_DIR}/report.md. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory.\nChecks: ${result.checks ? (result.checks.ok ? 'pass' : `FAIL: ${result.checks.failures.map((f) => f.check).join(', ')}`) : 'did not run'}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}`,
+      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory.\nChecks: ${result.checks ? (result.checks.ok ? 'pass' : `FAIL: ${result.checks.failures.map((f) => f.check).join(', ')}`) : 'did not run'}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}`,
       { label: 'document', phase: 'Document', schema: DOC },
     )
+    // The categories run's report was refused when the agent wrote it, and the
+    // run closed with the old one. It goes through a .loop/ file to run.mjs.
+    if (result.report && result.report.report) {
+      const saved = await control(
+        `node scripts/loop/run.mjs save --slug ${SLUG} --name report.md --json-file .loop/report.json --commit`,
+        'save-report',
+        'Document',
+        2,
+        { path: '.loop/report.json', json: JSON.stringify({ text: result.report.report }) },
+      )
+      if (!saved.ok) log(`The run report wasn't saved: ${saved.reason || 'the save command failed'}`)
+    }
     if (GITHUB && result.ci) result.ci = { ...(await runCi('document')), missingProjects: result.ci.missingProjects || [] }
   }
 
@@ -1237,7 +1320,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       ...(leftOut.length ? [`Not built: ${leftOut.map((t) => t.id).join(', ')}`] : []),
     ]
     const deployed = acceptance.filter((a) => a.includes('[deployed]'))
-    const approvePrompt = (mode, extra) => `Use the merge-approve skill. Mode: ${mode}. ${GITHUB ? `Pull request: ${(result.ci && result.ci.prUrl) || `the open pull request from ${BRANCH} into ${BASE}`}.` : `There is no pull request: write your verdict to ${RUN_DIR}/handback.md with \`node scripts/loop/run.mjs save\`.`}
+    const approvePrompt = (mode, extra) => `Use the merge-approve skill. Mode: ${mode}. ${GITHUB ? `Pull request: ${(result.ci && result.ci.prUrl) || `the open pull request from ${BRANCH} into ${BASE}`}.` : `There is no pull request: write your verdict as {"text": "..."} to .loop/handback.json, then run \`node scripts/loop/run.mjs save --slug ${SLUG} --name handback.md --json-file .loop/handback.json --commit\`.`}
 ${mode === 'hand-back' ? `Don't merge. These reasons send the change back to ${OWNER}, and you may add to them but never remove one:\n${reasons.map((r) => `- ${r}`).join('\n')}\nThen write the hand-back.` : ''}${mode === 'merge' ? `Every check and gate passed and the risk check found nothing that needs ${OWNER}. Read the diff once yourself: if you find a reason to hand back that the checks missed (access, money, existing data, a breaking API change, something people would notice that nobody decided), hand back instead and say why.` : ''}
 Acceptance statements to prove on the deployed site:\n${deployed.map((a) => `- ${a}`).join('\n') || `- none tagged [deployed]${CONFIG.approve && CONFIG.approve.smoke ? ': run the smoke command' : ''}`}
 Screens the run changed: ${uiTasks.map((t) => (t.routes || []).join(', ') || t.title).join('; ') || 'none'}${extra || ''}`

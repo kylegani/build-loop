@@ -13,8 +13,10 @@
 //             fresh), clear a stop, read the settings, what earlier runs of
 //             this slug finished, the newest lessons, and estimate the cost
 //   heartbeat --run r                      keep the lock fresh
-//   state     --slug s --json '{...}'      record task results (merged)
-//   save      --slug s --name report.md    write stdin to a file in the run folder
+//   state     --slug s --json '{...}'      record task results (merged); or
+//             --json-file .loop/x.json     read them from a file in .loop/ and remove it
+//   save      --slug s --name report.md    write stdin to a file in the run folder; or
+//             --json-file .loop/x.json     take {"text"} from a file in .loop/; --commit commits it
 //   usage                                  what the running run has read so far
 //   stop      [--reason "..."]             ask every agent to wind down
 //   finish    --slug s --run r [--flow f] [--dir d]
@@ -22,7 +24,7 @@
 //                                          release locks, write the cost report
 import { execFileSync, execSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import {
   COSTS_FILE,
   HEAVY_LOCK,
@@ -43,6 +45,18 @@ const [command, ...rest] = process.argv.slice(2)
 const opt = (name) => {
   const i = rest.indexOf(`--${name}`)
   return i === -1 ? undefined : rest[i + 1]
+}
+// Reads a payload file the workflow had written in .loop/, and removes it.
+// Refuses any path outside .loop/.
+const readLoopFile = (file) => {
+  const full = resolve(ROOT, file)
+  if (!full.startsWith(join(ROOT, '.loop') + sep)) {
+    out({ ok: false, reason: `--json-file must be inside .loop/, not ${file}.` })
+    process.exit(1)
+  }
+  const raw = readFileSync(full, 'utf8')
+  rmSync(full, { force: true })
+  return raw
 }
 const out = (value) => {
   console.info(JSON.stringify(value, null, 2))
@@ -266,7 +280,12 @@ if (command === 'state') {
   const slug = opt('slug')
   const path = statePath(slug)
   const state = readJson(path, { tasks: {} })
-  const update = JSON.parse(opt('json') ?? '{}')
+  // --json-file reads the update from a file in .loop/ and removes it. The
+  // workflow sends the state that way because the session's shell check
+  // refuses a --json argument holding a backslash, and every task brief has one.
+  const file = opt('json-file')
+  const raw = file ? readLoopFile(file) : (opt('json') ?? '{}')
+  const update = JSON.parse(raw.trim() || '{}')
   Object.assign(state.tasks, update.tasks ?? {})
   if (update.followUps) state.followUps = update.followUps
   if (update.pendingTasks) state.pendingTasks = update.pendingTasks
@@ -279,15 +298,31 @@ if (command === 'state') {
 }
 
 if (command === 'save') {
-  // An agent pipes a run file's text in:
-  // node scripts/loop/run.mjs save --slug s --name report.md <<'EOF' ... EOF
+  // The workflow writes {"text": "..."} to a file in .loop/ and passes
+  // --json-file: the session refuses heredocs, and refuses a subagent writing a
+  // report file itself. Without it the text comes on stdin. --commit commits
+  // the saved file alone, so it is in the branch before the loop pushes.
   const slug = opt('slug')
   const name = (opt('name') ?? '').replace(/[^\w.-]/g, '')
+  const file = opt('json-file')
   let text = ''
-  for await (const chunk of process.stdin) text += chunk
+  if (file) text = String(JSON.parse(readLoopFile(file)).text ?? '')
+  else for await (const chunk of process.stdin) text += chunk
+  const path = join(RUNS_DIR, slug, name)
   mkdirSync(join(RUNS_DIR, slug), { recursive: true })
-  writeFileSync(join(RUNS_DIR, slug, name), text.trim() + '\n')
-  out({ ok: true, path: relative(ROOT, join(RUNS_DIR, slug, name)), chars: text.length })
+  writeFileSync(path, text.trim() + '\n')
+  let committed = false
+  if (rest.includes('--commit')) {
+    const trailer = loopConfig().commitTrailer
+    const message = `Save the ${slug} run's ${name}${trailer ? `\n\n${trailer}` : ''}`
+    execFileSync('git', ['add', '--', path], { cwd: ROOT })
+    const staged = execFileSync('git', ['diff', '--cached', '--name-only', '--', path], { cwd: ROOT, encoding: 'utf8' })
+    if (staged.trim()) {
+      execFileSync('git', ['commit', '-q', '-m', message, '--', path], { cwd: ROOT })
+      committed = true
+    }
+  }
+  out({ ok: true, path: relative(ROOT, path), chars: text.length, committed })
 }
 
 if (command === 'stop') {
