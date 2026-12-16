@@ -7,6 +7,7 @@
 // flow, the saved task graph, and fixers merged into a few groups.
 // Run it after every change to build-loop.js (scripts/loop/self-check.mjs does):
 //   node .claude/workflows/dry-run.mjs
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -858,6 +859,42 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
     "a payload's sha256 goes in the prompt and on the command line",
     json.includes('Café') && command.endsWith(` --sha256 ${hex}`) && p.split(hex).length === 3,
   )
+}
+
+// --- Quoting -------------------------------------------------------------------------
+{
+  // Task ids, sections, file names and research paths come from agents and went
+  // into another agent's shell command bare (review, finding 8).
+  const id = "a b'c;d"
+  const file = "src/my file's;x.ts"
+  const r = await runLoop(
+    {
+      goal: 'g',
+      stages: ['research', 'build'],
+      tasks: [task(id, { files: [file], sections: ["docs/x.md#It's; here"], research: [{ kind: 'convention', question: 'q' }] })],
+    },
+    withSettings({ builderChecks: ['lint {files}'] }),
+  )
+  const p = r.prompts[`build:${id}`] || ''
+  const command = (p.match(/`(node scripts\/loop\/context\.mjs [^`]*)`/) || [])[1] || ''
+  const lint = (p.match(/`(lint [^`]*)`/) || [])[1] || ''
+  const argv = (line) =>
+    spawnSync('sh', ['-c', `printf '%s\\n' ${line.split(' ').slice(1).join(' ')}`], { encoding: 'utf8' }).stdout.split('\n').slice(0, -1)
+  const args = argv(command)
+  const at = (flag) => args[args.indexOf(flag) + 1]
+  check(
+    'agent-made ids, sections, files and research paths reach a shell command as one argument each, with no backslash',
+    at('--task') === id &&
+      at('--files') === file &&
+      at('--sections') === "docs/x.md#It's; here" &&
+      at('--research') === `docs/build-loop/research/x/${id}-1.md` &&
+      JSON.stringify(argv(lint)) === JSON.stringify([file]) &&
+      !command.includes('\\'),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', slug: 'x; git push', stages: ['build'], tasks: [task('a')] })
+  check('a slug that is not plain stops the run before any agent', Boolean(r.error) && r.calls.length === 0)
 }
 
 if (failures.length) {

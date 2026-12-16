@@ -67,6 +67,10 @@ const A = args || {}
 if (!A.goal) throw new Error('build-loop needs args.goal')
 const SLUG = A.slug || 'change'
 const RUN_ID = A.runId || SLUG
+// The slug, run id and base go into commands bare, so they must be plain.
+for (const [name, value] of [['slug', SLUG], ['runId', RUN_ID], ['base', A.base]])
+  if (value !== undefined && !/^[\w./@^~-]+$/.test(String(value)))
+    throw new Error(`args.${name} may hold only letters, digits and . / @ ^ ~ - _ (got ${JSON.stringify(value)})`)
 const STAGES = A.stages || ['spec', 'research', 'build', 'verify', 'document', 'approve', 'retro']
 const has = (s) => STAGES.includes(s)
 const RUN_DIR = `docs/build-loop/runs/${SLUG}`
@@ -222,7 +226,15 @@ function sha256(text) {
   }
   return H.map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('')
 }
-const quote = (value) => `'${JSON.stringify(value).replace(/'/g, "'\\''")}'`
+// Quotes a value for a shell command another agent runs. Values agents made
+// (task ids, file names, research paths) went in bare, so a space, quote or
+// semicolon split or ended the command. Single quotes, with a quote inside
+// written as '"'"', because the session's shell check refuses a backslash.
+const shq = (value) => {
+  const s = String(value)
+  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`
+}
+const quote = (value) => shq(JSON.stringify(value))
 // The run state carries whole task briefs, full of quotes, apostrophes and
 // backticks. As a --json argument the session's shell check refused it (and a
 // heredoc too), so no state was saved. It goes through a file in .loop/.
@@ -580,7 +592,7 @@ const runChecks = async (label) => {
 const runCi = async (label) => {
   if (!GITHUB) return { state: 'skipped', failing: [] }
   const pr = await control(
-    `node scripts/loop/ship.mjs pr --slug ${SLUG} --title ${quote(A.title || A.goal.slice(0, 90))}`,
+    `node scripts/loop/ship.mjs pr --slug ${SLUG} --title ${shq(A.title || A.goal.slice(0, 90))}`,
     `${label}-pr`,
     'CI',
   )
@@ -725,7 +737,7 @@ try {
     }
   }
 
-  const fill = (command, files) => command.replace('{files}', files.join(' '))
+  const fill = (command, files) => command.replace('{files}', files.map(shq).join(' '))
   // A builder check is a command with {files}, or { name, command, files }
   // where files is a pattern: that check gets only the task's files that match
   // it, and is left out when none do.
@@ -749,7 +761,7 @@ Readiness answers for this task: ${t.readiness || `none given: hold the task to 
 Acceptance:${(t.acceptance || []).map((a) => `\n- ${a}`).join('')}`
   const hasResearch = (t) => (t.researchDocs || []).filter(Boolean).length > 0
   const contextCmd = (t) =>
-    `node scripts/loop/context.mjs --task ${t.id} --areas ${(t.areas || []).join(',') || 'none'} --sections "${(t.sections || []).join(',')}"${hasResearch(t) ? ` --research ${t.researchDocs.filter(Boolean).join(',')}` : ''} --files ${t.files.join(',')}`
+    `node scripts/loop/context.mjs --task ${shq(t.id)} --areas ${shq((t.areas || []).join(',') || 'none')} --sections ${shq((t.sections || []).join(','))}${hasResearch(t) ? ` --research ${shq(t.researchDocs.filter(Boolean).join(','))}` : ''} --files ${shq(t.files.join(','))}`
   const RESEARCH_RULE = "Follow the research decisions; cite a design decision's chosen reference in the component's doc comment."
   const SCREEN_RULE =
     "Design a task with a screen yourself with the screen-design skill, from its research decision: name the shape, diff against the project's closest existing screen, climb the surface ladder no higher than needed, and design every state (full, empty, loading, failed)."
