@@ -16,166 +16,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-
-const loop = fileURLToPath(new URL('./build-loop.js', import.meta.url))
-const src = readFileSync(loop, 'utf8').replace(/^export const meta/m, 'const meta')
-
-const defaults = Object.fromEntries(
-  Object.entries(
-    JSON.parse(readFileSync(fileURLToPath(new URL('../../scripts/loop/lib/loop.defaults.json', import.meta.url)), 'utf8')),
-  ).filter(([k]) => k !== 'note' && !k.endsWith('Why')),
-)
-// A project with GitHub CI, screens, a merging approver and two risk areas.
-const SETTINGS = {
-  ...defaults,
-  useAgentTypes: false,
-  owner: 'Sam',
-  baseBranch: 'develop',
-  reading: { ui: [], data: [], api: [], auth: [] },
-  ci: { provider: 'github', workflowFile: '.github/workflows/ci.yml', projectPattern: '--project=(\\S+)' },
-  screens: { baseUrl: 'http://localhost:3000', roles: { admin: '.auth/admin.json', anonymous: null } },
-  approve: { mode: 'merge', smoke: 'npm run smoke' },
-  riskPaths: { money: ['billing'], access: ['auth'] },
-}
-const START = {
-  ok: true,
-  config: SETTINGS,
-  done: [],
-  lessons: [],
-  estimate: { tokens: 1, overBudget: false },
-}
-const APPROVED = {
-  outcome: 'merged',
-  prUrl: 'u',
-  mergeSha: 's',
-  failures: [],
-  tested: ['smoke'],
-  notTested: [],
-  concerns: [],
-}
-const built = (id, more = {}) => ({ id, status: 'done', changedFiles: [], notes: 'ok', conventions: [], followUps: [], ...more })
-const finding = { severity: 'major', where: 'src/x.ts:4', problem: 'p', evidence: 'e', fix: 'f' }
-
-function stubs(behaviour = {}) {
-  const state = { running: 0, peak: 0, calls: [], logs: [], prompts: {}, models: {} }
-  let checksRun = 0
-  let ciRun = 0
-  const rechecks = {}
-  const garbled = new Set()
-  const agent = async (prompt, opts) => {
-    state.running += 1
-    state.peak = Math.max(state.peak, state.running)
-    state.calls.push(opts.label)
-    state.prompts[opts.label] = prompt
-    state.models[opts.label] = opts.model ?? null
-    state.types = { ...state.types, [opts.label]: opts.agentType ?? null }
-    await new Promise((r) => setTimeout(r, 2 + (prompt.length % 5)))
-    state.running -= 1
-    const l = opts.label
-    // behaviour.trailing: runners that add text after the JSON, as real ones
-    // add "[exited with code 0]". behaviour.garbleOnce: a label whose first
-    // answer isn't JSON at all.
-    const stdout = (value) => {
-      if (behaviour.garbleOnce === l && !garbled.has(l)) {
-        garbled.add(l)
-        return { stdout: 'The command printed nothing I could read.' }
-      }
-      return { stdout: `${JSON.stringify(value, null, 2)}${behaviour.trailing ?? ''}` }
-    }
-    if (l === 'control:start') return stdout(behaviour.start ?? START)
-    if (l.startsWith('control:state')) {
-      if (behaviour.stateThrows) throw new Error('subagent completed without calling StructuredOutput')
-      return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave), context: behaviour.spent ?? 0 })
-    }
-    if (l === 'control:finish') return stdout({ ok: true, killed: [] })
-    if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
-    if (l.startsWith('control:checks')) {
-      checksRun += 1
-      const failing = behaviour.checksFail === 'always' || (behaviour.checksFail === 'once' && checksRun === 1)
-      return stdout(
-        failing
-          ? { ok: false, failures: [{ check: 'typecheck', output: 'error TS2322 in src/x.ts' }], passed: [], skipped: [] }
-          : { ok: true, failures: [], passed: ['typecheck'], skipped: [] },
-      )
-    }
-    if (/^control:.*-pr$/.test(l))
-      return stdout(
-        behaviour.prFails && (!behaviour.prFailsOn || `control:${behaviour.prFailsOn}` === l)
-          ? { ok: false, reason: behaviour.prFails }
-          : { ok: true, url: 'https://github.com/x/pull/1', number: 1, sha: 'c1' },
-      )
-    if (/^control:.*-ci-\d+$/.test(l)) {
-      ciRun += 1
-      return stdout({ ok: true, state: behaviour.ci ?? 'pass', failing: [], sha: behaviour.ciSha ? behaviour.ciSha(ciRun) : 'c1' })
-    }
-    if (l === 'control:matrix') return stdout({ ok: true, missing: behaviour.missing ?? [] })
-    if (l === 'control:risk') return stdout({ ok: true, reasons: behaviour.risk ?? [] })
-    // The commit the gates judged without CI, and the files commits since then
-    // touched (git prints names, not JSON).
-    if (/^control:head-(r\d+|gates)$/.test(l)) return { stdout: '0123456789abcdef0123456789abcdef01234567\n' }
-    if (/^control:touched-r\d+$/.test(l)) return { stdout: `${(behaviour.touched ?? ['src/x.ts']).join('\n')}\n[exited with code 0]` }
-    if (l.startsWith('recheck:')) {
-      rechecks[l] = (rechecks[l] ?? 0) + 1
-      if (behaviour.recheck) return behaviour.recheck(l, rechecks[l])
-      return {
-        gate: l.slice(8),
-        pass: !behaviour.stuckGate,
-        summary: 'fixed',
-        findings: behaviour.stuckGate ? [finding] : [],
-        followUps: ['elsewhere'],
-      }
-    }
-    if (l.startsWith('own:')) {
-      const id = l.slice(4).replace(/(-pass\d+)?(-retry)?$/, '')
-      if (behaviour.owner) return behaviour.owner(id, l)
-      return { tasks: [built(id)], checks: 'checks pass' }
-    }
-    if (l.startsWith('review:')) return { gate: 'review', pass: !behaviour.reviewFinds, summary: 's', findings: behaviour.reviewFinds ? [finding] : [] }
-    if (l === 'spec' && behaviour.spec) return behaviour.spec(prompt)
-    if (l.startsWith('build:')) {
-      const id = l.slice(6).replace(/-retry$/, '')
-      const custom = behaviour.build?.[id]
-      if (typeof custom === 'function') return custom(state)
-      return built(id)
-    }
-    if (l.startsWith('research:'))
-      return { doc: `docs/build-loop/research/x/${l.slice(9)}.md`, decision: 'd', sources: ['https://example.com/docs (v1)'] }
-    if (behaviour.silentGate === l) return null
-    if (behaviour.gates?.[l]) return { gate: l, summary: 's', ...behaviour.gates[l] }
-    if (l.startsWith('gate:') || l.startsWith('preview:') || l.startsWith('audit:')) {
-      const fails = behaviour.failGate === l || behaviour.stuckGate === l
-      return { gate: l, pass: !fails, summary: 's', findings: fails ? (behaviour.gateFindings ?? [finding]) : [] }
-    }
-    if (l.startsWith('integrate')) return { gate: 'checks', pass: true, summary: 'ok', findings: [] }
-    if (behaviour.fixer && l.startsWith('fix:') && behaviour.fixer(l) !== undefined) return behaviour.fixer(l)
-    if (/^fix:plan-r\d+$/.test(l)) return behaviour.plan ? behaviour.plan(prompt) : { tasks: [] }
-    // A fix task is built like any task and returns the build schema.
-    if (/^fix:r\d+-\d+(-retry)?$/.test(l)) return behaviour.fix ? behaviour.fix(l) : built(l)
-    if (l.startsWith('fix')) return { fixed: [], notFixed: [], changedFiles: [] }
-    if (l === 'document') return { recorded: [], reportPath: 'r', report: behaviour.reportText ?? 'r' }
-    if (l === 'control:save-report' || l === 'control:handback-save') return stdout({ ok: true, committed: true })
-    if (l === 'control:handback-comment') return stdout({ ok: true, url: 'https://github.com/x/pull/1' })
-    if (l.startsWith('approve')) return behaviour.approve ? behaviour.approve(l) : APPROVED
-    if (l === 'retro') return { lessons: [], proposals: [] }
-    return null
-  }
-  return { state, agent }
-}
-
-async function runLoop(args, behaviour) {
-  const { state, agent } = stubs(behaviour)
-  const parallel = (thunks) => Promise.all(thunks.map((t) => t().catch(() => null)))
-  const fn = new Function('args', 'agent', 'parallel', 'phase', 'log', 'budget', 'workflow', `return (async()=>{${src}})()`)
-  let out = null
-  let error = null
-  try {
-    out = await fn(args, agent, parallel, () => {}, (m) => state.logs.push(m), {}, null)
-  } catch (e) {
-    error = e
-  }
-  return { out, error, ...state }
-}
+import { APPROVED, SETTINGS, START, built, finding, runLoop } from './dry-run-stubs.mjs'
 
 const task = (id, more = {}) => ({
   id,
@@ -1416,6 +1257,66 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
 {
   const r = await runLoop({ goal: 'g', slug: 'x; git push', stages: ['build'], tasks: [task('a')] })
   check('a slug that is not plain stops the run before any agent', Boolean(r.error) && r.calls.length === 0)
+}
+
+// --- Retro proposals -------------------------------------------------------------------
+{
+  // Five retros returned 37 proposals as sentences in the result, and none
+  // became a check (review, finding 9). They are typed now, and saved.
+  const typed = {
+    kind: 'dry-run-case',
+    target: '.claude/workflows/dry-run.mjs',
+    problem: 'A gate failed on minor findings alone.',
+    evidence: 'recheck:copy "None of the three findings is fixed."',
+    check: 'A gate with only minors passes and sends no recheck.',
+    repeats: 'p1',
+  }
+  const r = await runLoop(
+    { goal: 'g', runId: 'wf_1', stages: ['build', 'retro'], tasks: [task('a')] },
+    {
+      start: {
+        ...START,
+        openProposals: [{ id: 'p1', kind: 'setting', target: 'loop.config.json', problem: 'Copy findings had no fix task.' }],
+        warnings: ['Proposal p1, p4 repeats across 2 runs: "Copy findings had no fix task."'],
+      },
+      retro: () => ({ lessons: ['l'], proposals: [typed] }),
+    },
+  )
+  const save = r.prompts['control:save-proposals'] || ''
+  const command = save.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs save')) || ''
+  const items = r.schemas.retro?.properties?.proposals?.items || {}
+  check(
+    "the retro returns each proposal typed: a kind of check, the file, the problem, the evidence and the check",
+    JSON.stringify(items.properties?.kind?.enum) === JSON.stringify(['dry-run-case', 'script-check', 'guard-rule', 'setting', 'prompt']) &&
+      ['kind', 'target', 'problem', 'evidence', 'check'].every((f) => (items.required || []).includes(f)),
+  )
+  check(
+    'the proposals are appended to proposals.json through run.mjs save, with the run id',
+    /^node scripts\/loop\/run\.mjs save --slug change --run wf_1 --proposals --json-file \.loop\/proposals\.json --commit --sha256 [0-9a-f]{64}$/.test(command) &&
+      save.includes(JSON.stringify({ proposals: [typed] })) &&
+      r.calls.indexOf('control:save-proposals') > r.calls.indexOf('retro') &&
+      JSON.stringify(r.out.retro.saved) === JSON.stringify(['p1']),
+  )
+  check(
+    'the preflight logs a warning for a proposal whose problem came back, and the result keeps it',
+    r.logs.some((m) => /^Warning: Proposal p1, p4 repeats across 2 runs/.test(m)) && r.out.warnings.length === 1,
+  )
+  check('the retro sees the open proposals, to mark a repeat by id', /p1 \(setting, loop\.config\.json\): Copy findings had no fix task\./.test(r.prompts.retro || ''))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build', 'retro'], tasks: [task('a')] }, { retro: () => ({ lessons: ['l'], proposals: [] }) })
+  check('a retro with no proposals saves nothing', !r.calls.includes('control:save-proposals'))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'retro'], tasks: [task('a')] },
+    {
+      retro: () => {
+        throw new Error('subagent completed without calling StructuredOutput')
+      },
+    },
+  )
+  check('a retro that fails leaves the run its result', Boolean(r.out) && r.out.retro === null && r.logs.some((m) => /retro failed/.test(m)))
 }
 
 if (failures.length) {

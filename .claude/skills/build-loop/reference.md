@@ -23,7 +23,7 @@ Audit (on its own): the whole repo against the readiness standard -> a task grap
 | Document | Conventions recorded, the run report written and committed. | `loop-integrator` |
 | Approve | Merges and checks the result, or hands back (below). A certain hand-back needs no approver: the loop writes and posts it. | `loop-approver` |
 | Teardown | Always runs. Kills heavy processes its own agents left, releases the locks, writes the cost report. | `loop-runner` |
-| Retro | Lessons, and every proposed change to the loop as a check: a dry-run case, a guard rule, a script check or a setting. | `loop-retro` |
+| Retro | Lessons as prose in `lessons.md`, and every proposed change to the loop typed: the kind of check (a dry-run case, a script check, a guard rule, a setting, or a prompt when no check can hold it), the loop file it goes in, the problem, the evidence (an agent's label and the words of its result) and the check. The loop appends them to `proposals.json` (below). | `loop-retro` |
 
 ## The two flows
 
@@ -79,6 +79,7 @@ Rules live in the agent types and the guard hook (`scripts/loop/guard.mjs`), whi
 ## Controls
 
 - **Worktrees.** Every run works on its own branch in its own worktree under `.claude/worktrees/`. Locks live in `.loop/` beside the shared `.git`, so they hold across every worktree on the machine.
+- **One copy.** The preflight (`run.mjs start`) refuses to run when any loop file differs from what `install.mjs` recorded in `.claude/build-loop.manifest.json`, or is missing, and names each one. A copy installed before the manifest existed runs with a warning until it is installed again.
 - **One run at a time.** The run lock has a heartbeat; a crashed run's lock counts as abandoned after `abandonedLockMinutes`.
 - **One heavy process at a time.** The check script and screenshots take the heavy lock. A project can take it in its own e2e runner too (see the README).
 - **A stop switch.** `node scripts/loop/run.mjs stop`; the guard then refuses every subagent's next command.
@@ -91,12 +92,22 @@ Rules live in the agent types and the guard hook (`scripts/loop/guard.mjs`), whi
 - **Verifying after the fact.** `args.base` moves every diff, the check script and the risk check off the base branch, so work already merged can be verified against the commit before it.
 - **Soft caps by label.** A label's own cap in `softCaps` (`"gate:ui"`) wins over its role's: the UI gate spends most of its tokens on screenshots.
 
+## Improving the loop
+
+The loop changes only in its own repo, and every project runs an installed copy. Three copies once drifted apart by up to 129 lines while all said version 2.0, so a copy changed by hand no longer runs (Controls, One copy).
+
+- **Proposals.** Each retro appends its typed proposals to `docs/build-loop/proposals.json` with an id, the run id and the date (`run.mjs save --proposals`). The preflight reads the file: it gives the retro the open ones, so a repeat names the earlier id in `repeats`, and it logs a warning (and returns it in the result's `warnings`) for every problem that came back in two or more runs. Five retros once returned 37 proposals as sentences and none became a check, while "every finding needs a fix task" was a lesson in all four passes.
+- **Replay.** `node scripts/loop/replay.mjs --journal <journal.jsonl>` runs the workflow with every agent answered from a real run's journal, by label and in order, at no token cost, and prints the result. Labels the journal lacks get the dry run's canned answers and are listed. A fault seen in a run becomes a failing test: replay the run, assert the fault, fix, assert it is gone.
+- **Maintaining.** The `loop-maintain` skill, used in the loop's own repo and never installed, takes the open proposals, writes the failing test for each first (a dry-run case, a replay assertion, a guard or script test), fixes it, runs the self-check and opens one pull request for the owner. Once it is merged and installed, `run.mjs proposals --close <ids> --by <pull request>` closes them and marks the lessons they name `[done]`, which takes those lessons out of what agents read.
+- **A fix made in a project.** `node install.mjs --sync <project>`, run in the loop's own repo, copies the project's changed loop files back into its working tree, merged with what changed there since the install, and commits nothing. Review it and send it as a pull request.
+
 ## Files a run writes
 
 ```
 docs/build-loop/
   readiness.md            the standard (written at setup)
-  lessons.md              one line per lesson, newest last
+  lessons.md              one line per lesson, newest last; "- [done]" once a check covers it
+  proposals.json          every retro's typed proposals, open or closed
   costs.json              every run's cost by role, for the next estimate
   research/<slug>/        one write-up per research question
   runs/<slug>/            spec.md, tasks.json, state.json, report.md, cost.md, handback.md

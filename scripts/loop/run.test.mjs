@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
+import { loopFileHash, MANIFEST } from './lib/loop-config.mjs'
 import { makeRepo } from './lib/test-repo.mjs'
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex')
@@ -99,5 +100,159 @@ describe('run.mjs save', () => {
     assert.equal(result.json?.ok, true, result.stdout + result.stderr)
     assert.equal(result.json.committed, true)
     assert.equal(r.git('status', '--porcelain'), '')
+  })
+})
+
+// A retro's typed proposals, saved for the loop's maintainer (docs/build-loop/proposals.json).
+const proposal = (more = {}) => ({
+  kind: 'dry-run-case',
+  target: '.claude/workflows/dry-run.mjs',
+  problem: 'The copy gate failed on minor findings alone, and no fixer was given them.',
+  evidence: 'recheck:copy "None of the three findings is fixed."',
+  check: 'A dry-run case: a gate with only minor findings passes and sends no recheck.',
+  ...more,
+})
+const saveProposals = (r, run, proposals, extra = []) => {
+  const payload = JSON.stringify({ proposals })
+  r.write('.loop/proposals.json', payload)
+  return r.run('run.mjs', ['save', '--slug', 's', '--run', run, '--proposals', '--json-file', '.loop/proposals.json', '--sha256', sha256(payload), ...extra])
+}
+const readProposals = (r) => JSON.parse(readFileSync(join(r.root, 'docs/build-loop/proposals.json'), 'utf8')).proposals
+const startRun = (r, run = 'r9') => r.run('run.mjs', ['start', '--slug', 's', '--run', run])
+
+describe('run.mjs save --proposals', () => {
+  it('appends each proposal with an id, the run, the slug, the date and status open, and commits the file alone', () => {
+    const r = repo()
+    r.write('notes.txt', 'work in progress')
+    const first = saveProposals(r, 'r1', [proposal()], ['--commit'])
+    assert.equal(first.json?.ok, true, first.stdout + first.stderr)
+    assert.deepEqual(first.json.ids, ['p1'])
+    const second = saveProposals(r, 'r2', [proposal({ kind: 'setting', target: 'loop.config.json' })], ['--commit'])
+    assert.deepEqual(second.json.ids, ['p2'])
+    const list = readProposals(r)
+    assert.deepEqual(list.map((p) => [p.id, p.run, p.slug, p.status, p.kind]), [
+      ['p1', 'r1', 's', 'open', 'dry-run-case'],
+      ['p2', 'r2', 's', 'open', 'setting'],
+    ])
+    assert.ok(!Number.isNaN(Date.parse(list[0].date)))
+    assert.equal(r.git('status', '--porcelain'), '?? notes.txt')
+    assert.equal(r.git('show', '--name-only', '--format=', 'HEAD'), 'docs/build-loop/proposals.json')
+  })
+
+  it('refuses a proposal that is not typed, and saves nothing', () => {
+    const r = repo()
+    const result = saveProposals(r, 'r1', [proposal(), { ...proposal(), kind: 'advice' }, { ...proposal(), evidence: '' }])
+    assert.equal(result.json?.ok, false, result.stdout + result.stderr)
+    assert.match(result.json.reason, /proposal 2.*kind/)
+    assert.match(result.json.reason, /proposal 3.*evidence/)
+    assert.equal(existsSync(join(r.root, 'docs/build-loop/proposals.json')), false)
+  })
+})
+
+describe('run.mjs start and earlier proposals', () => {
+  it('warns about a proposal whose problem came back in a second run, naming both', () => {
+    const r = repo()
+    saveProposals(r, 'r1', [proposal(), proposal({ kind: 'script-check', target: 'scripts/loop/cost.mjs', problem: 'cost.md counts each response twice.' })])
+    saveProposals(r, 'r2', [proposal({ problem: 'Minor findings on the copy gate failed it, and no fixer was given them.' })])
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const result = startRun(r)
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    const warnings = result.json.warnings.filter((w) => /repeats/.test(w))
+    assert.equal(warnings.length, 1, JSON.stringify(result.json.warnings))
+    assert.match(warnings[0], /p1, p3/)
+    assert.match(warnings[0], /2 runs/)
+    assert.deepEqual(result.json.openProposals.map((p) => p.id), ['p1', 'p2', 'p3'])
+  })
+
+  it('counts a proposal the retro marked as repeating an earlier one, whatever its words', () => {
+    const r = repo()
+    saveProposals(r, 'r1', [proposal()])
+    saveProposals(r, 'r2', [proposal({ problem: 'Rechecks ran on findings nobody fixed.', repeats: 'p1' })])
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const result = startRun(r)
+    assert.ok(result.json.warnings.some((w) => /p1, p2/.test(w) && /repeats/.test(w)), JSON.stringify(result.json.warnings))
+  })
+
+  it('gives no repeat warning for one run, however many proposals it made', () => {
+    const r = repo()
+    saveProposals(r, 'r1', [proposal(), proposal({ target: 'scripts/loop/run.mjs' })])
+    r.git('checkout', '-q', '-b', 'loop/s')
+    assert.deepEqual(startRun(r).json.warnings.filter((w) => /repeats/.test(w)), [])
+  })
+
+  it('leaves lessons marked done out of the lessons it returns', () => {
+    const r = repo({ files: { 'docs/build-loop/lessons.md': '- 2026-12-01: still open\n- [done] 2026-12-02: has a check now\n' } })
+    r.git('checkout', '-q', '-b', 'loop/s')
+    assert.deepEqual(startRun(r).json.lessons, ['- 2026-12-01: still open'])
+  })
+})
+
+describe('run.mjs proposals --close', () => {
+  it('closes proposals with what closed them, and marks their lessons done', () => {
+    const r = repo({ files: { 'docs/build-loop/lessons.md': '- 2026-12-01: Copy findings stayed open because no fix task owned them.\n- 2026-12-01: another lesson\n' } })
+    saveProposals(r, 'r1', [proposal({ lesson: 'Copy findings stayed open because no fix task owned them.' }), proposal({ target: 'x' })], ['--commit'])
+    const result = r.run('run.mjs', ['proposals', '--close', 'p1', '--by', 'https://github.com/example/loop/pull/3', '--commit'])
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    assert.deepEqual(result.json.closed, ['p1'])
+    const [p1, p2] = readProposals(r)
+    assert.equal(p1.status, 'closed')
+    assert.equal(p1.closedBy, 'https://github.com/example/loop/pull/3')
+    assert.equal(p2.status, 'open')
+    const lessons = readFileSync(join(r.root, 'docs/build-loop/lessons.md'), 'utf8')
+    assert.match(lessons, /^- \[done\] 2026-12-01: Copy findings/m)
+    assert.match(lessons, /^- 2026-12-01: another lesson/m)
+    assert.equal(r.git('status', '--porcelain'), '')
+  })
+
+  it('refuses an id it does not hold', () => {
+    const r = repo()
+    saveProposals(r, 'r1', [proposal()])
+    const result = r.run('run.mjs', ['proposals', '--close', 'p7', '--by', 'x'])
+    assert.equal(result.json?.ok, false)
+    assert.match(result.json.reason, /p7/)
+  })
+})
+
+// One copy of the loop: install.mjs records a hash per file, and a run refuses
+// a copy that was changed by hand (review, finding 10: three copies differed
+// by up to 129 lines, all saying version 2.0).
+describe('run.mjs start and the install manifest', () => {
+  const install = (r, files) => {
+    const hashes = Object.fromEntries(files.map((f) => [f, existsSync(join(r.root, f)) ? loopFileHash(r.root, f) : sha256(f)]))
+    r.write(MANIFEST, JSON.stringify({ source: { commit: 'abc1234def' }, files: hashes }))
+    r.commit('install the loop')
+  }
+
+  it('refuses a copy whose loop files differ from the manifest or are missing, naming them', () => {
+    const r = repo()
+    install(r, ['scripts/loop/run.mjs', 'scripts/loop/checks.mjs', 'scripts/loop/gone.mjs'])
+    r.write('scripts/loop/checks.mjs', `${readFileSync(join(r.root, 'scripts/loop/checks.mjs'), 'utf8')}\n// a local patch\n`)
+    r.commit('patch checks')
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const result = startRun(r)
+    assert.equal(result.json?.ok, false, result.stdout + result.stderr)
+    assert.match(result.json.reason, /scripts\/loop\/checks\.mjs/)
+    assert.match(result.json.reason, /Missing: scripts\/loop\/gone\.mjs/)
+    assert.match(result.json.reason, /abc1234/)
+    assert.match(result.json.reason, /install\.mjs .*--force/)
+    assert.match(result.json.reason, /install\.mjs --sync/)
+    assert.equal(existsSync(join(r.root, '.loop/run.lock')), false)
+  })
+
+  it('runs when every loop file matches the manifest', () => {
+    const r = repo()
+    install(r, ['scripts/loop/run.mjs', 'scripts/loop/checks.mjs'])
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const result = startRun(r)
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    assert.deepEqual(result.json.warnings.filter((w) => /manifest/.test(w)), [])
+  })
+
+  it('warns, and still runs, when the copy has no manifest', () => {
+    const r = repo()
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const result = startRun(r)
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    assert.ok(result.json.warnings.some((w) => /no \.claude\/build-loop\.manifest\.json/.test(w)), JSON.stringify(result.json.warnings))
   })
 })
