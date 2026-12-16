@@ -55,6 +55,7 @@ function stubs(behaviour = {}) {
   const state = { running: 0, peak: 0, calls: [], logs: [], prompts: {}, models: {} }
   let checksRun = 0
   let ciRun = 0
+  const rechecks = {}
   const garbled = new Set()
   const agent = async (prompt, opts) => {
     state.running += 1
@@ -104,7 +105,13 @@ function stubs(behaviour = {}) {
     }
     if (l === 'control:matrix') return stdout({ ok: true, missing: behaviour.missing ?? [] })
     if (l === 'control:risk') return stdout({ ok: true, reasons: behaviour.risk ?? [] })
-    if (l.startsWith('recheck:'))
+    // The commit the gates judged without CI, and the files commits since then
+    // touched (git prints names, not JSON).
+    if (/^control:head-r\d+$/.test(l)) return { stdout: '0123456789abcdef0123456789abcdef01234567\n' }
+    if (/^control:touched-r\d+$/.test(l)) return { stdout: `${(behaviour.touched ?? ['src/x.ts']).join('\n')}\n[exited with code 0]` }
+    if (l.startsWith('recheck:')) {
+      rechecks[l] = (rechecks[l] ?? 0) + 1
+      if (behaviour.recheck) return behaviour.recheck(l, rechecks[l])
       return {
         gate: l.slice(8),
         pass: !behaviour.stuckGate,
@@ -112,6 +119,7 @@ function stubs(behaviour = {}) {
         findings: behaviour.stuckGate ? [finding] : [],
         followUps: ['elsewhere'],
       }
+    }
     if (l.startsWith('own:')) {
       const id = l.slice(4).replace(/(-pass\d+)?(-retry)?$/, '')
       if (behaviour.owner) return behaviour.owner(id, l)
@@ -128,14 +136,16 @@ function stubs(behaviour = {}) {
     }
     if (l.startsWith('research:'))
       return { doc: `docs/build-loop/research/x/${l.slice(9)}.md`, decision: 'd', sources: ['https://example.com/docs (v1)'] }
-    if (l.startsWith('gate:') || l.startsWith('preview:') || l.startsWith('audit:'))
-      return {
-        gate: l,
-        pass: behaviour.failGate !== l && behaviour.stuckGate !== l,
-        summary: 's',
-        findings: behaviour.failGate === l && behaviour.gateFindings ? behaviour.gateFindings : [finding],
-      }
+    if (behaviour.gates?.[l]) return { gate: l, summary: 's', ...behaviour.gates[l] }
+    if (l.startsWith('gate:') || l.startsWith('preview:') || l.startsWith('audit:')) {
+      const fails = behaviour.failGate === l || behaviour.stuckGate === l
+      return { gate: l, pass: !fails, summary: 's', findings: fails ? (behaviour.gateFindings ?? [finding]) : [] }
+    }
     if (l.startsWith('integrate')) return { gate: 'checks', pass: true, summary: 'ok', findings: [] }
+    if (behaviour.fixer && l.startsWith('fix:') && behaviour.fixer(l) !== undefined) return behaviour.fixer(l)
+    if (/^fix:plan-r\d+$/.test(l)) return behaviour.plan ? behaviour.plan(prompt) : { tasks: [] }
+    // A fix task is built like any task and returns the build schema.
+    if (/^fix:r\d+-\d+(-retry)?$/.test(l)) return behaviour.fix ? behaviour.fix(l) : built(l)
     if (l.startsWith('fix')) return { fixed: [], notFixed: [], changedFiles: [] }
     if (l === 'document') return { recorded: [], reportPath: 'r', report: behaviour.reportText ?? 'r' }
     if (l === 'control:save-report') return stdout({ ok: true, committed: true })
@@ -876,6 +886,182 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
       r.calls.indexOf('control:save-report') > r.calls.indexOf('document') &&
       ciAfter > -1,
   )
+}
+
+// --- The fix round -------------------------------------------------------------------
+const minor = (problem, where = 'app/copy.tsx:3') => ({ severity: 'minor', where, problem, evidence: 'e', fix: 'f' })
+const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity, where, problem, evidence: `seen in ${where}`, fix: 'f' })
+{
+  // Minerva's last pass: copy failed with 8 minors and no fixer got any of them.
+  const minors = Array.from({ length: 8 }, (_, i) => minor(`wordy line ${i + 1}`))
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'verify', 'document'], tasks: [task('a')] },
+    { gates: { 'gate:copy': { pass: false, findings: minors } } },
+  )
+  check(
+    'a gate with only minor findings passes, and its minors are listed in the result and the report',
+    !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) &&
+      r.out.gates.find((g) => g.gate === 'copy').pass === true &&
+      r.out.minor.length === 8 &&
+      /wordy line 8/.test(r.prompts.document),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { gates: { 'gate:security': { pass: true, findings: [major('no rate limit')] } } },
+  )
+  check(
+    'a gate that says it passed but lists a major finding fails',
+    r.calls.includes('fix:plan-r1') && r.calls.includes('recheck:security'),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { gates: { 'gate:readiness-scale': { pass: false, findings: [], summary: 'not sure' } } },
+  )
+  check(
+    'a gate that says it failed with no finding passes, gets no empty recheck, and its summary is kept',
+    !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) && r.out.minor.some((m) => /not sure/.test(m)),
+  )
+}
+{
+  let plan = ''
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    {
+      gates: {
+        'gate:ui': { pass: false, findings: [major('code field cut off'), minor('tight spacing')] },
+        'gate:copy': { pass: false, findings: [major('code field cut off'), major('wrong owner', 'src/y.ts:9', 'blocker')] },
+      },
+      plan: (prompt) => {
+        plan = prompt
+        return {
+          tasks: [
+            { ...task('one', { files: [] }), fixes: ['F1'] },
+            { ...task('two', { files: ['lib/other.ts'], dependsOn: ['one'] }), fixes: ['F2'] },
+          ],
+        }
+      },
+    },
+  )
+  const one = r.prompts['fix:r1-1'] || ''
+  const two = r.prompts['fix:r1-2'] || ''
+  check(
+    'one planning call turns every blocker and major, once each, into fix tasks, and leaves the minors out',
+    r.calls.filter((c) => c === 'fix:plan-r1').length === 1 &&
+      plan.split('code field cut off').length === 2 &&
+      /wrong owner/.test(plan) &&
+      !/tight spacing/.test(plan),
+  )
+  check(
+    'fix tasks are built by fixers from their prepared reading, own the files their findings cite, and keep their order',
+    r.calls.indexOf('fix:r1-1') < r.calls.indexOf('fix:r1-2') &&
+      /You own these files and folders, and only these: src\/x\.ts/.test(one) &&
+      /only these: lib\/other\.ts, src\/y\.ts/.test(two) &&
+      /seen in src\/y\.ts:9/.test(two) &&
+      /node scripts\/loop\/context\.mjs --task fix-r1-2/.test(two) &&
+      r.models['fix:r1-1'] === 'opus',
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { failGate: 'gate:ui', fix: (l) => (l === 'fix:r1-1' ? null : built(l)) },
+  )
+  check('a fixer that returns nothing is run once more', r.calls.includes('fix:r1-1-retry'))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a', { designRisk: true })] },
+    { gates: { 'preview:a': { pass: false, findings: [major('cramped')] } }, fixer: (l) => (l === 'fix:preview-a' ? null : undefined) },
+  )
+  check('a preview fixer that returns nothing is run once more', r.calls.includes('fix:preview-a-retry'))
+}
+{
+  // recheck:ui said "None of the four copy findings is fixed. The worktree is clean".
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { failGate: 'gate:ui', touched: [] })
+  check(
+    'a finding counts as fixed only when a commit after the gate touched its file',
+    /git log --format= --name-only c1\.\.HEAD/.test(r.prompts['control:touched-r1'] || '') &&
+      !r.calls.includes('recheck:ui') &&
+      r.out.gates.find((g) => g.gate === 'ui').pass === false,
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { failGate: 'gate:ui', ...withSettings({ ci: { provider: 'none' } }) },
+  )
+  check(
+    "with CI off, the fix round asks git for the gate's commit and checks the cited files against it",
+    r.calls.indexOf('control:head-r1') < r.calls.indexOf('fix:r1-1') &&
+      /0123456789abcdef0123456789abcdef01234567\.\.HEAD/.test(r.prompts['control:touched-r1'] || '') &&
+      r.calls.includes('recheck:ui'),
+  )
+}
+{
+  // recheck:readiness-scale said "The prompt did not include the list of findings to recheck".
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    {
+      gates: {
+        'gate:tests': { pass: true, findings: [], uncovered: ['a: the code expires after 10 minutes'] },
+        'gate:ui': { pass: false, findings: [major('shown twice'), minor('tiny')] },
+      },
+    },
+  )
+  const ui = r.prompts['recheck:ui'] || ''
+  check(
+    'each recheck gets exactly the findings sent for fixing, and untested statements reach the planner and the recheck',
+    /expires after 10 minutes/.test(r.prompts['fix:plan-r1'] || '') &&
+      /expires after 10 minutes/.test(r.prompts['recheck:tests'] || '') &&
+      /shown twice/.test(ui) &&
+      !/tiny/.test(ui),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { stuckGate: 'gate:ui', touched: [], ...withSettings({ maxFixRounds: 2 }) },
+  )
+  check(
+    'no second fix round when the first fixed nothing',
+    !r.calls.includes('fix:plan-r2') && r.out.fixRounds === 1 && r.logs.some((m) => /No second fix round/.test(m)),
+  )
+}
+{
+  const two = [major('x wrong'), major('y wrong', 'src/y.ts:1')]
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    {
+      gates: { 'gate:ui': { pass: false, findings: two } },
+      touched: ['src/x.ts', 'src/y.ts'],
+      recheck: (l, n) => ({ gate: 'ui', pass: n > 1, summary: 's', findings: n > 1 ? [] : [two[1]] }),
+      ...withSettings({ maxFixRounds: 2 }),
+    },
+  )
+  check(
+    'a second fix round runs when the first fixed something',
+    r.calls.includes('fix:plan-r2') && r.out.fixRounds === 2 && r.out.gates.find((g) => g.gate === 'ui').pass === true,
+  )
+}
+{
+  const fu = [
+    { file: 'e2e/setup.ts', change: 'The e2e build does not start: wrangler refuses the config' },
+    { file: 'app/routes/home.tsx', change: 'The screenshot shows the code field cut off at 390px' },
+  ]
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { build: { a: () => built('a', { followUps: fu }) } })
+  check(
+    'a follow-up that mentions e2e or a screenshot becomes a task, not a gate note',
+    r.calls.includes('build:follow-1') && r.calls.includes('build:follow-2') && !/Builders also asked for/.test(r.prompts['gate:tests']),
+  )
+}
+{
+  const carried = { file: 'tests/login.spec.ts', change: 'The e2e test run fails in CI on the second code', from: 'gate tests', finding: true }
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { start: { ...START, done: ['a'], openFollowUps: [carried] } })
+  check('a finding carried from an earlier run becomes a task even when it mentions a test run', r.calls.includes('build:follow-1'))
 }
 
 // --- Decisions before building -------------------------------------------------------

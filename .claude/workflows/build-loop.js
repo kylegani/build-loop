@@ -140,7 +140,14 @@ const control = async (cmd, label, phaseName, tries = 2, payload = null, options
   // A runner that fails (an API error, a false flag) or returns text with no
   // JSON in it is tried once more, then reported as a runner failure, never as
   // something the script said.
-  const parsed = r && r.stdout ? (options.raw ? { ok: true, stdout: r.stdout } : firstJson(r.stdout)) : undefined
+  const parsed =
+    !r || typeof r.stdout !== 'string'
+      ? undefined
+      : options.raw
+        ? { ok: true, stdout: r.stdout }
+        : r.stdout
+          ? firstJson(r.stdout)
+          : undefined
   if (parsed && typeof parsed === 'object') return parsed
   if (tries > 1) return control(cmd, label, phaseName, tries - 1, payload, options)
   return {
@@ -366,6 +373,24 @@ const TASK_LIST = {
   properties: { tasks: { type: 'array', items: TASK } },
   required: ['tasks'],
 }
+// A fix task is a task that also names the findings it fixes, by id.
+const FIX_PLAN = {
+  type: 'object',
+  properties: {
+    tasks: {
+      type: 'array',
+      items: {
+        ...TASK,
+        properties: {
+          ...TASK.properties,
+          fixes: { type: 'array', items: { type: 'string' }, description: 'The id of every finding this task fixes' },
+        },
+        required: [...TASK.required, 'fixes'],
+      },
+    },
+  },
+  required: ['tasks'],
+}
 const RESEARCH = {
   type: 'object',
   properties: {
@@ -542,6 +567,22 @@ const run = (role, prompt, opts = {}) => {
   )
 }
 
+// A fixer that returns nothing is run once more, from what is on disk. Fixer
+// results used to be ignored, so a fixer that returned nothing changed nothing.
+const runFixer = async (prompt, opts) => {
+  const first = await run('fixer', prompt, opts).catch((e) => {
+    log(`${opts.label} failed: ${(e && e.message) || e}`)
+    return null
+  })
+  if (first) return first
+  log(`${opts.label} returned nothing; one more fixer carries on from what is on disk`)
+  return run(
+    'fixer',
+    `${prompt}\n\nAn earlier fixer of this work ended without a result. Start from \`git status\` and \`git diff\`, and finish what it left.`,
+    { ...opts, label: `${opts.label}-retry` },
+  ).catch(() => null)
+}
+
 // Runs fn over items with at most n at once and keeps each result at its
 // item's index (null when the agent failed).
 async function pool(items, n, fn) {
@@ -575,6 +616,8 @@ const result = {
   ci: null,
   gates: [],
   fixRounds: 0,
+  fixTasks: [],
+  minor: [],
   followUpsOpen: [],
   approval: null,
   auditTasks: null,
@@ -584,6 +627,24 @@ const result = {
 }
 let stopped = false
 let approval = null
+
+// A gate passes when it has no blocker, no major and no untested acceptance
+// statement, worked out here, not taken from the gate. Minor findings never fail
+// a gate: in Minerva's first slice the copy gate failed on 8 minors, no fixer
+// got them (minors were dropped past 3 a gate), and the recheck failed it again.
+// They go in result.minor and the report for the owner.
+const serious = (f) => f.severity !== 'minor'
+const keepMinor = (line) => {
+  if (!result.minor.includes(line)) result.minor.push(line)
+}
+const judge = (g) => {
+  const findings = g.findings || []
+  const uncovered = g.uncovered || []
+  for (const f of findings.filter((x) => !serious(x))) keepMinor(`${g.gate}: ${f.where}: ${f.problem} Fix: ${f.fix}`)
+  const pass = !findings.some(serious) && !uncovered.length
+  if (pass && g.pass === false && !findings.length) keepMinor(`${g.gate}: said it failed with no blocker, major or untested statement: ${g.summary}`)
+  return { ...g, findings, uncovered, agentPass: g.pass, pass }
+}
 
 // The check script's failures, one per check, with the error text a fixer
 // starts from. A runner failure counts as a failed check, never as a pass.
@@ -876,12 +937,19 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
   // else by folder.
   const isDoc = (file) => /\.mdx?$/.test(file)
   const gateNotes = { tests: [], ui: [] }
-  const gateFor = (change) =>
-    /screenshot|ui gate|preview/i.test(change)
-      ? 'ui'
-      : /--repeat-each|e2e|end-to-end|tests gate|in ci\b|test run/i.test(change)
-        ? 'tests'
-        : null
+  // A follow-up goes to a gate as a note only when it is addressed to one
+  // ("Tests gate: run it with --repeat-each=3"), and the log says so. Anything
+  // else that mentions e2e, a test run or a screenshot is work: in Minerva's
+  // first slice "the e2e build would not start" became a note for the tests
+  // gate and nothing fixed it. A finding carried from a gate is never a note.
+  const gateFor = (f) =>
+    f.finding
+      ? null
+      : /^\s*(ui gate|preview)\b/i.test(f.change)
+        ? 'ui'
+        : /^\s*tests gate\b|--repeat-each/i.test(f.change)
+          ? 'tests'
+          : null
   const followUpTasks = () => {
     const groups = {}
     for (const f of openFollowUps.splice(0)) {
@@ -889,9 +957,10 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         result.optionalFollowUps.push(`${f.file}: ${f.change}`)
         continue
       }
-      const gate = gateFor(f.change)
+      const gate = gateFor(f)
       if (gate) {
         gateNotes[gate].push(`${f.file}: ${f.change} (from ${f.from})`)
+        log(`A follow-up from ${f.from} goes to the ${gate} gate as a note: ${f.change}`)
         continue
       }
       if (isDoc(f.file)) {
@@ -959,6 +1028,12 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
       )
     openFollowUps.push(...(pre.openFollowUps || []))
     followCount = tasks.filter((t) => t.id.startsWith('follow-')).length
+    // Follow-ups and findings an earlier run left open become tasks now, so
+    // they are built even when every planned task is done.
+    for (const f of followUpTasks()) {
+      tasks.push(f)
+      ids.add(f.id)
+    }
     for (const t of tasks) if (t.skip || DONE_BEFORE.has(t.id)) done.add(t.id)
     for (const id of DONE_BEFORE) done.add(id)
     let allowance = Infinity
@@ -979,9 +1054,8 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         `Preview review of task "${t.id}" (${t.title}) before anything builds on it. Use the screen-verify skill on these screens only: ${(t.routes || []).join(', ') || 'the screens it changed'}. Judge it strictly against the project's design docs, the screen-design skill and its research decision. Fix nothing.`,
         { label: `preview:${t.id}`, phase: 'Preview', schema: GATE, marks: ['preview'] },
       )
-      if (review && !review.pass)
-        await run(
-          'fixer',
+      if (review && !judge({ ...review, gate: `preview:${t.id}` }).pass)
+        await runFixer(
           `Fix the preview findings for task "${t.id}" in its files (${t.files.join(', ')}):\n${review.findings.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} Fix: ${f.fix}`).join('\n')}\n\nBefore you return, shoot the screens you changed with the screen-verify skill's script and look at them.${FLOW === 'owner' ? ` Then commit as ${COMMIT_FORM}${TRAILER}.` : ''}`,
           { label: `fix:preview-${t.id}`, phase: 'Preview', schema: FIX },
         )
@@ -1071,8 +1145,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         { label: `review:${name}${suffix}`, phase: 'Build', schema: GATE },
       )
       if (review && review.findings.length) {
-        const fix = await run(
-          'fixer',
+        const fix = await runFixer(
           `Fix the fresh review's findings for tasks ${built.map((t) => t.id).join(', ')}, in their files (${built.flatMap((t) => t.files).join(', ')}):\n${review.findings.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}\n\nFix every blocker and major and the quick safe minors, re-run the checks they touch, and commit as ${COMMIT_FORM}${TRAILER}. If a finding is wrong, say why. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation goes in notFixed as a decision for the lead.`,
           { label: `fix:review-${name}${suffix}`, phase: 'Build', schema: FIX },
         )
@@ -1268,22 +1341,35 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         : []),
     ]
     const results = await pool(items, MAX_PARALLEL, (thunk) => thunk())
-    return results.flat().filter(Boolean)
+    return results.flat().filter(Boolean).map(judge)
   }
-  const failed = (g) => !g.pass || (g.uncovered && g.uncovered.length > 0)
-  const recheck = (g) =>
-    run(
+  const failed = (g) => !g.pass
+  // A recheck gets exactly what was sent for fixing from its gate: its blocker
+  // and major findings and its untested statements, never an empty list. A gate
+  // that failed only on untested statements once got no list at all.
+  const recheck = (g, sent) => {
+    const findings = sent.filter((x) => x.kind !== 'untested')
+    const untested = sent.filter((x) => x.kind === 'untested')
+    return run(
       'gate',
-      `Recheck for gate "${g.gate}". Check only whether each finding below is fixed now${g.gate === 'ui' ? ' (re-shoot only the screens they name)' : g.gate === 'tests' ? ` (${ciText()})` : ''}. Pass when every one is fixed. Anything new you notice on screens or code the fix did not touch goes in followUps, not findings. Fix nothing.\n${g.findings.map((f) => `- [${f.severity}] ${f.where}: ${f.problem}`).join('\n')}${g.uncovered && g.uncovered.length ? `\nAnd these acceptance statements need a test: ${g.uncovered.join('; ')}` : ''}`,
+      `Recheck for gate "${g.gate}". These are exactly the findings sent for fixing after your first pass. Check only whether each one is fixed now${g.gate === 'ui' ? ' (re-shoot only the screens they name)' : g.gate === 'tests' ? ` (${ciText()})` : ''}. In findings, list each one that is not fixed, with its where and problem as given here, and leave out the ones that are.${untested.length ? ' In uncovered, list each statement below that still has no test.' : ''} Anything new you notice on screens or code the fix did not touch goes in followUps, not findings. Fix nothing.${findings.length ? `\n${findings.map((x) => `- [${x.severity}] ${x.where}: ${x.problem}`).join('\n')}` : ''}${untested.length ? `\nAcceptance statements that need a test:\n${untested.map((x) => `- ${x.statement}`).join('\n')}` : ''}`,
       { label: `recheck:${g.gate}`, phase: 'Verify', schema: GATE, marks: [g.gate] },
     ).then((r) => r && { ...r, gate: g.gate })
+  }
 
   // Findings grouped by the task that owns their file, else by folder, and
-  // merged down to at most FIX_GROUPS fixers. Every file is in exactly one
+  // merged down to at most FIX_GROUPS groups. Every file is in exactly one
   // group, so groups never share a file and run side by side. One fixer per
   // file meant ten fixers each re-reading the same context to change a line
   // or two.
-  const fileOf = (where) => where.split(/[\s:(,]/)[0]
+  // The file a finding cites, as git prints it: no line, quotes or "./".
+  const fileOf = (where) =>
+    String(where || '')
+      .trim()
+      .replace(/^[`'"]+/, '')
+      .split(/[\s:(,`'"]/)[0]
+      .replace(/^\.\//, '')
+  const isPath = (file) => Boolean(file) && /[./]/.test(file)
   const areaOf = (file) => {
     const owner = tasks.find((t) => owns(t, file))
     return owner ? `task ${owner.id}` : file.split('/').slice(0, 3).join('/')
@@ -1304,19 +1390,171 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       smallest.files.forEach((file) => into.files.add(file))
       into.items.push(...smallest.items)
     }
-    return list.map((g) => ({ file: [...g.files].join(', '), items: g.items }))
+    return list.map((g) => ({ file: [...g.files].join(', '), files: [...g.files], items: g.items }))
   }
-  const runFixers = async (round, findings, extra) => {
+  // The fixers for what failed after a merge.
+  const runFixers = async (round, findings) => {
     const groups = fixGroups(findings)
-    log(
-      `Fix round ${round}: ${findings.length} findings in ${new Set(findings.map((f) => fileOf(f.where))).size} files, ${groups.length} fixers`,
-    )
+    log(`Fix round ${round}: ${findings.length} findings, ${groups.length} fixers`)
     return pool(groups, MAX_PARALLEL, (g, i) =>
-      run(
-        'fixer',
-        `Fix round ${round}, ${g.file}:\n${g.items.map((f) => `- [${f.severity}${f.gate ? `, ${f.gate}` : ''}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}${extra || ''}\n\nFix every blocker and major finding, and the quick safe minor ones, starting in ${g.file}. If a finding is wrong, say why. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation goes in notFixed as a decision for the lead. Don't commit: the loop commits after the round. Stop at about ${FIXER_CAP} tool calls and report what is left.`,
+      runFixer(
+        `Fix round ${round}, ${g.file}:\n${g.items.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}\n\nFix every finding, starting in ${g.file}. If a finding is wrong, say why. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation goes in notFixed as a decision for the lead. Don't commit: the loop commits after the round. Stop at about ${FIXER_CAP} tool calls and report what is left.`,
         { label: `fix:r${round}-${i + 1}`, phase: 'Fix', schema: FIX },
       ),
+    )
+  }
+
+  // --- The fix round ---------------------------------------------------------
+  // Every failing check and every blocker and major finding of the failing
+  // gates, once each (the same problem in the same file from two gates is one
+  // item), with an id the planner and the rechecks refer to.
+  const statementFile = (statement) => {
+    const owner = tasks.find((t) => statement.startsWith(`${t.id}: `))
+    return (owner && owner.files[0]) || 'the tests'
+  }
+  const fixItems = (failingGates, checks) => {
+    const items = []
+    const add = (item) => {
+      const same = items.find((x) => x.kind === item.kind && x.file === item.file && x.problem === item.problem)
+      if (same) return same.gates.push(...item.gates)
+      const prefix = item.kind === 'untested' ? 'U' : 'F'
+      items.push({ ...item, id: `${prefix}${items.filter((x) => x.id.startsWith(prefix)).length + 1}` })
+    }
+    for (const f of checks) add({ ...f, kind: 'check', gates: [f.gate], file: isPath(fileOf(f.where)) ? fileOf(f.where) : null })
+    for (const g of failingGates) {
+      for (const f of g.findings.filter(serious)) add({ ...f, kind: 'finding', gates: [g.gate], file: fileOf(f.where) })
+      for (const statement of g.uncovered)
+        add({
+          kind: 'untested',
+          gates: [g.gate],
+          severity: 'major',
+          where: statementFile(statement),
+          problem: `Nothing checks this acceptance statement: ${statement}`,
+          evidence: `The ${g.gate} gate traced no test to it.`,
+          fix: 'Add the test that proves it.',
+          statement,
+          file: null,
+        })
+    }
+    return items
+  }
+  const itemLine = (x) => `- ${x.id} [${x.severity}, ${x.gates.join(', ')}] ${x.where}: ${x.problem} (${x.evidence}) Fix: ${x.fix}`
+  // One planning call turns the items into fix tasks in the task schema. Each
+  // task owns the files its findings cite. An item the plan leaves out, or a
+  // plan that never comes, is grouped by the loop instead: nothing is dropped.
+  // In Minerva's first slice fix tasks were written by hand.
+  const planFixes = async (round, items) => {
+    const plan = await run(
+      'spec',
+      `Fix round ${round}. Turn the findings below into fix tasks, in the task schema the change-spec skill uses. Change no file. Merge findings that are the same problem reported by more than one gate. Every task lists in fixes the id of each finding it fixes, and every id goes in exactly one task. A task owns the files its findings cite and any other file its fix needs, and its files are disjoint from any task that could run beside it; set dependsOn where one fix needs another first. ${FIX_GROUPS > 1 ? `Make as few tasks as the files allow, at most ${FIX_GROUPS}` : 'Make one task'}. Give each task the areas and doc sections its fix needs, and acceptance statements that say how each fix is proved, tagged as in the spec.\n\nFindings:\n${items.map(itemLine).join('\n')}`,
+      { label: `fix:plan-r${round}`, phase: 'Fix', schema: FIX_PLAN },
+    ).catch((e) => {
+      log(`The fix plan for round ${round} failed: ${(e && e.message) || e}`)
+      return null
+    })
+    const known = new Set(items.map((x) => x.id))
+    const claimed = new Set()
+    const planned = ((plan && plan.tasks) || [])
+      .map((t) => ({ ...t, fixes: (t.fixes || []).filter((id) => known.has(id) && !claimed.has(id) && claimed.add(id)) }))
+      .filter((t) => t.fixes.length)
+    const left = items.filter((x) => !claimed.has(x.id))
+    if (left.length) log(`Fix round ${round}: the loop groups ${left.length} findings the plan left out (${left.map((x) => x.id).join(', ')})`)
+    const grouped = fixGroups(left).map((g) => {
+      const owner = tasks.find((t) => g.files.some((f) => owns(t, f)))
+      return {
+        title: `Fix ${g.files.filter(isPath).join(', ') || 'the failing checks'}`,
+        brief: 'Fix the findings below.',
+        files: [],
+        dependsOn: [],
+        areas: owner ? owner.areas : [],
+        sections: owner ? owner.sections : [],
+        acceptance: g.items.map((x) => x.problem),
+        ui: owner ? owner.ui : false,
+        readiness: owner ? owner.readiness : 'As the task that owns these files decided.',
+        fixes: g.items.map((x) => x.id),
+      }
+    })
+    const newId = {}
+    planned.forEach((t, i) => (newId[t.id] = `fix-r${round}-${i + 1}`))
+    return [...planned, ...grouped].map((t, i) => {
+      const id = `fix-r${round}-${i + 1}`
+      const mine = items.filter((x) => t.fixes.includes(x.id))
+      return {
+        ...t,
+        id,
+        title: t.title || `Fix ${t.fixes.join(', ')}`,
+        brief: `${t.brief || 'Fix the findings below.'}\n\nFindings to fix, with their evidence:\n${mine.map(itemLine).join('\n')}`,
+        files: [...new Set([...(t.files || []), ...mine.map((x) => x.file).filter(isPath)])],
+        dependsOn: (t.dependsOn || []).map((d) => newId[d]).filter((d) => d && d !== id),
+        areas: t.areas || [],
+        sections: t.sections || [],
+        acceptance: (t.acceptance || []).length ? t.acceptance : mine.map((x) => x.problem),
+        ui: Boolean(t.ui),
+        readiness: t.readiness || 'As the task that owns these files decided.',
+      }
+    })
+  }
+  const fixPrompt = (t, round) => `Fix round ${round}, task ${taskBrief(t)}
+
+Start by running \`${contextCmd(t)}\` and read the file it writes: it replaces reading the docs in full.${t.files.length ? '' : ' This task owns no file up front: change only the files the failing checks name.'}
+Fix every finding above, starting from its evidence. If one is wrong, say why in notes and leave it. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation is a follow-up with decision: true. Then ${builderChecks(t)}, and run the checks the findings name, one heavy process at a time under the machine's lock. Don't commit: the loop commits after the round. Stop at about ${FIXER_CAP} tool calls: if the task isn't finished by then, return status "partial" with what is left in notes. List every change you need in a file you don't own as a follow-up.`
+  // Fix tasks are built like any wave: those whose dependencies are done and
+  // whose files don't overlap, side by side.
+  const buildFixes = async (round, fixTasks) => {
+    const finished = new Set()
+    const left = [...fixTasks]
+    const results = []
+    while (left.length) {
+      const owned = []
+      const batch = []
+      for (const t of left)
+        if (t.dependsOn.every((d) => finished.has(d)) && !overlap(t.files, owned)) {
+          batch.push(t)
+          owned.push(...t.files)
+        }
+      if (!batch.length) batch.push(left[0])
+      for (const t of batch) left.splice(left.indexOf(t), 1)
+      const built = await pool(batch, MAX_PARALLEL, (t) =>
+        runFixer(fixPrompt(t, round), {
+          label: `fix:r${round}-${fixTasks.indexOf(t) + 1}`,
+          phase: 'Fix',
+          schema: BUILD,
+          marks: marksOf(t),
+        }),
+      )
+      built.forEach((r, i) => {
+        const t = batch[i]
+        finished.add(t.id)
+        results.push(
+          r ? { ...r, id: t.id } : { id: t.id, status: 'failed', changedFiles: [], notes: 'Two fixers returned no result.', followUps: [] },
+        )
+      })
+    }
+    return results
+  }
+  // The files commits since the gate's commit touched. A finding counts as
+  // fixed only when one of them is the file it cites: recheck:ui once found
+  // "None of the four copy findings is fixed. The worktree is clean".
+  const headSha = async (round) => {
+    const r = await control('git rev-parse HEAD', `head-r${round}`, 'Fix', 2, null, { raw: true })
+    const m = r.ok && r.stdout.match(/\b[0-9a-f]{7,40}\b/)
+    return m ? m[0] : null
+  }
+  const touchedSince = async (sha, round) => {
+    if (!sha) {
+      log(`Fix round ${round}: the gate's commit is unknown, so no finding with a file counts as fixed.`)
+      return new Set()
+    }
+    const r = await control(`git log --format= --name-only ${shq(sha)}..HEAD`, `touched-r${round}`, 'Fix', 2, null, { raw: true })
+    if (!r.ok) {
+      log(`Fix round ${round}: the files changed since ${sha} could not be read (${r.reason}), so no finding with a file counts as fixed.`)
+      return new Set()
+    }
+    return new Set(
+      r.stdout
+        .split('\n')
+        .map((l) => l.trim().replace(/^\.\//, ''))
+        .filter(Boolean),
     )
   }
   const commitFixes = (label) =>
@@ -1352,6 +1590,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
           ? result.checks.failures.map((c) => ({
               severity: 'blocker',
               gate: `check:${c.check}`,
+              check: c.check,
               where: c.file || c.check,
               problem: `${c.check} fails`,
               evidence: (c.output || '').slice(-1500),
@@ -1359,7 +1598,13 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
             }))
           : []
       let failing = result.gates.filter(failed)
+      let lastFixed = null
       while ((failing.length || checkFindings().length) && result.fixRounds < MAX_FIX && !stopped) {
+        // A second round only when the first fixed something.
+        if (lastFixed === 0) {
+          log(`No second fix round: round ${result.fixRounds} fixed nothing.`)
+          break
+        }
         const spent = await control('node scripts/loop/run.mjs usage', 'usage', 'Fix')
         if (!A.allowOverBudget && spent.context > CONFIG.budgetTokens) {
           log(
@@ -1369,38 +1614,64 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
           break
         }
         result.fixRounds += 1
+        const round = result.fixRounds
         phase('Fix')
-        const findings = [
-          ...checkFindings(),
-          ...failing.flatMap((g) =>
-            g.findings.filter((f) => f.severity !== 'minor' || g.findings.length <= 3).map((f) => ({ ...f, gate: g.gate })),
-          ),
-        ]
-        const uncovered = failing.flatMap((g) => g.uncovered || [])
-        await runFixers(
-          result.fixRounds,
-          findings,
-          uncovered.length
-            ? `\n\nAlso, nothing checks these acceptance statements; add the tests if they are in your file: ${uncovered.join('; ')}`
-            : '',
+        const items = fixItems(failing, checkFindings())
+        const since = (GITHUB && result.ci && result.ci.sha) || (await headSha(round))
+        const fixTasks = await planFixes(round, items)
+        log(
+          `Fix round ${round}: ${items.length} findings in ${new Set(items.map((x) => x.file || x.where)).size} files, ${fixTasks.length} fixers`,
         )
-        await commitFixes(`fix-r${result.fixRounds}`)
+        for (const r of await buildFixes(round, fixTasks)) {
+          const t = fixTasks.find((x) => x.id === r.id)
+          result.fixTasks.push({ id: r.id, round, status: r.status, fixes: t.fixes, notes: r.notes })
+          if (r.status !== 'done') log(`${r.id} (${t.fixes.join(', ')}) ended ${r.status}: ${r.notes}`)
+          for (const f of r.followUps || [])
+            if (f.decision) result.decisions.push(`${f.file}: ${f.change} (from ${r.id})`)
+            else result.followUpsOpen.push({ ...f, from: r.id })
+        }
+        await commitFixes(`fix-r${round}`)
         phase('Checks')
-        result.checks = await runChecks(`checks-r${result.fixRounds}`)
+        result.checks = await runChecks(`checks-r${round}`)
         phase('CI')
         result.ci = {
-          ...(await runCi(`fix-r${result.fixRounds}`)),
+          ...(await runCi(`fix-r${round}`)),
           missingProjects: (result.ci && result.ci.missingProjects) || [],
         }
         if (!ciHasResult(result.ci)) {
-          log(`Rechecks skipped after fix round ${result.fixRounds}: ${ciMissing(result.ci)} The gates stay as they were.`)
+          log(`Rechecks skipped after fix round ${round}: ${ciMissing(result.ci)} The gates stay as they were.`)
           break
         }
+        const touched = await touchedSince(since, round)
         phase('Verify')
+        let fixed = items.filter((x) => x.kind === 'check' && !checkFindings().some((c) => c.check === x.check)).length
         const again = []
-        for (const g of failing) again.push(await recheck(g))
-        for (const r of again.filter(Boolean)) result.gateFollowUps.push(...(r.followUps || []).map((f) => `${r.gate}: ${f}`))
-        result.gates = result.gates.map((g) => again.find((a) => a && a.gate === g.gate) || g)
+        for (const g of failing) {
+          const sent = items.filter((x) => x.gates.includes(g.gate))
+          const withFile = sent.filter((x) => x.kind === 'finding' && isPath(x.file))
+          const untouched = withFile.filter((x) => !touched.has(x.file))
+          if (untouched.length && untouched.length === sent.length) {
+            log(`Recheck of ${g.gate} skipped: no commit after the gate touched ${[...new Set(untouched.map((x) => x.file))].join(', ')}.`)
+            continue
+          }
+          const r = await recheck(g, sent)
+          if (!r) continue
+          result.gateFollowUps.push(...(r.followUps || []).map((f) => `${g.gate}: ${f}`))
+          const findings = [...(r.findings || [])]
+          for (const x of untouched)
+            if (!findings.some((f) => f.where === x.where || f.problem === x.problem))
+              findings.push({ ...x, evidence: `${x.evidence} No commit after the gate touched ${x.file}.` })
+          const next = judge({ ...r, gate: g.gate, findings })
+          again.push(next)
+          fixed += sent.filter((x) =>
+            x.kind === 'untested'
+              ? !next.uncovered.includes(x.statement)
+              : !next.findings.some((f) => serious(f) && (f.where === x.where || f.problem === x.problem)),
+          ).length
+        }
+        lastFixed = fixed
+        log(`Fix round ${round}: ${fixed} of ${items.length} findings fixed.`)
+        result.gates = result.gates.map((g) => again.find((a) => a.gate === g.gate) || g)
         failing = result.gates.filter(failed)
       }
       if (failing.length || checkFindings().length)
@@ -1410,10 +1681,16 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       result.gateFollowUps = [
         ...new Set([...result.gateFollowUps, ...result.gates.flatMap((g) => (g.followUps || []).map((f) => `${g.gate}: ${f}`))]),
       ]
+      // What is still open is saved for the next run as findings, so they
+      // become tasks there. Minor findings stay in result.minor.
       const carried = [
-        ...checkFindings().map((f) => ({ file: f.where, change: `${f.problem}. ${f.evidence.slice(-300)}`, from: f.gate })),
-        ...failing.flatMap((g) => g.findings.map((f) => ({ file: f.where, change: `${f.problem} Fix: ${f.fix}`, from: `gate ${g.gate}` }))),
+        ...checkFindings().map((f) => ({ file: f.where, change: `${f.problem}. ${f.evidence.slice(-300)}`, from: f.gate, finding: true })),
+        ...failing.flatMap((g) => [
+          ...g.findings.filter(serious).map((f) => ({ file: f.where, change: `${f.problem} Fix: ${f.fix}`, from: `gate ${g.gate}`, finding: true })),
+          ...g.uncovered.map((u) => ({ file: statementFile(u), change: `Add the test that proves: ${u}`, from: `gate ${g.gate}`, finding: true })),
+        ]),
         ...result.gateFollowUps.map((f) => ({ file: 'see the change', change: f, from: 'a gate' })),
+        ...result.followUpsOpen,
       ]
       if (carried.length) {
         await saveState({ followUps: carried }, 'state-verify', 'Verify')
@@ -1427,7 +1704,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
     phase('Document')
     result.report = await run(
       'integrator',
-      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory.\nChecks: ${result.checks ? (result.checks.ok ? 'pass' : `FAIL: ${result.checks.failures.map((f) => f.check).join(', ')}`) : 'did not run'}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}`,
+      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory.\nChecks: ${result.checks ? (result.checks.ok ? 'pass' : `FAIL: ${result.checks.failures.map((f) => f.check).join(', ')}`) : 'did not run'}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}\nMinor findings (for ${OWNER}; no fixer was sent): ${result.minor.join('; ') || 'none'}`,
       { label: 'document', phase: 'Document', schema: DOC },
     )
     // The categories run's report was refused when the agent wrote it, and the
