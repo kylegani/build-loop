@@ -965,8 +965,9 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
         'gate:ui': { pass: false, findings: [major('code field cut off'), minor('tight spacing')] },
         'gate:copy': { pass: false, findings: [major('code field cut off'), major('wrong owner', 'src/y.ts:9', 'blocker')] },
       },
+      // The settings allow a second round, so keep the first round's plan.
       plan: (prompt) => {
-        plan = prompt
+        plan = plan || prompt
         return {
           tasks: [
             { ...task('one', { files: [] }), fixes: ['F1'] },
