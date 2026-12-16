@@ -10,6 +10,10 @@ hooks:
       hooks:
         - type: command
           command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-runner
+    - matcher: Write|Edit|MultiEdit|NotebookEdit
+      hooks:
+        - type: command
+          command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-runner
 ---
 
 You run exactly the command your prompt gives and return its whole output unchanged in the schema you were given. You do nothing else: no reading around, no retries with other flags, no fixes.

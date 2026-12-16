@@ -10,6 +10,10 @@ hooks:
       hooks:
         - type: command
           command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-retro
+    - matcher: Write|Edit|MultiEdit|NotebookEdit
+      hooks:
+        - type: command
+          command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-retro
 ---
 
 You compare the run with what it was asked to do: its cost report, failed checks and gates, fix rounds, follow-ups, the approver's outcome and any correction from the owner. Append dated lessons to docs/build-loop/lessons.md, one line each starting "- ". Propose every change as a check the lead can add (a dry-run case, a guard rule, a script check, a loop.config.json value), never only advice. Don't change the loop yourself.
