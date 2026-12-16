@@ -1,34 +1,51 @@
 #!/usr/bin/env node
-// PreToolUse hook for Bash (wired in .claude/settings.json and in each
-// .claude/agents/loop-*.md). It enforces the build loop's rules for agents,
-// so a run's instructions can't talk an agent out of them:
+// PreToolUse hook for Bash, Write, Edit, MultiEdit and NotebookEdit (wired in
+// .claude/settings.json and in each .claude/agents/loop-*.md). It enforces
+// the build loop's rules for agents, so a run's instructions can't talk an
+// agent out of them:
 //
 //   - once a run is stopped (.loop/stop exists), every subagent's next
-//     command is refused, so agents wind down instead of retrying;
+//     command or write is refused, so agents wind down instead of retrying;
+//   - a loop agent writes only inside the run's worktree and .loop/, and
+//     never the loop's own scripts, agent types, skills, settings, CI,
+//     loop.config.json or a keys file, whether with a write tool or from the
+//     shell; some roles write only to their own paths (writeScopes);
 //   - no subagent polls with a sleep loop;
-//   - no loop agent touches a protected branch or runs anything on the
-//     forbidden list;
+//   - no loop agent touches a protected branch, reads the keys file, changes
+//     GitHub through gh, or runs anything on the forbidden list;
 //   - only owners, gates, integrators, fixers, the approver and the runner
 //     (which runs the loop's own check scripts) start heavy processes
 //     (servers, browsers, builds, test runs);
 //   - only the approver pushes, merges, reverts or comments;
 //   - only owners, integrators, fixers and the approver commit.
 //
+// Commands are read the way the shell reads them (lib/shell.mjs): every
+// command on the line counts, including those after a newline, inside $( ),
+// backticks, ( ), { }, sh -c, eval and inline node or python code, with
+// wrappers such as env, xargs and timeout taken off. This is a tripwire for
+// agents that drift, not a sandbox: a script an agent writes and runs is out
+// of its sight, so the operating system sandbox, a token scoped to one repo
+// and branch protection on GitHub hold the hard lines.
+//
 // The main session (no agent_id) is never blocked: the person and the lead
 // stay in control. Exit 2 with a message is how a hook refuses a tool call.
 //
 //   node scripts/loop/guard.mjs [role]    role from an agent file, else from agent_type
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   LOOP_DIR,
+  MAIN_ROOT,
   STOP_FILE,
-  invokesForbidden,
+  forbiddenReason,
+  invokesCommit,
   invokesHeavy,
-  invokesOutward,
   loopConfig,
-  segments,
-  bare,
+  outwardRuns,
+  runWorktree,
+  shellWriteRefusal,
+  writeRefusal,
 } from './lib/loop-config.mjs'
 
 const HEAVY_ROLES = new Set([
@@ -44,6 +61,7 @@ const COMMIT_ROLES = new Set(['loop-owner', 'loop-integrator', 'loop-fixer', 'lo
 let input = ''
 for await (const chunk of process.stdin) input += chunk
 const call = JSON.parse(input || '{}')
+const tool = call.tool_name ?? 'Bash'
 const command = call.tool_input?.command ?? ''
 const role = process.argv[2] ?? call.agent_type ?? null
 const subagent = Boolean(call.agent_id || call.agent_type)
@@ -53,7 +71,7 @@ if (existsSync(join(LOOP_DIR, 'guard-debug'))) {
   mkdirSync(LOOP_DIR, { recursive: true })
   appendFileSync(
     join(LOOP_DIR, 'guard.log'),
-    `${JSON.stringify({ at: new Date().toISOString(), agent_id: call.agent_id, agent_type: call.agent_type, role, command: command.slice(0, 120) })}\n`,
+    `${JSON.stringify({ at: new Date().toISOString(), agent_id: call.agent_id, agent_type: call.agent_type, role, tool, command: command.slice(0, 120), path: call.tool_input?.file_path ?? call.tool_input?.notebook_path })}\n`,
   )
 }
 
@@ -69,6 +87,23 @@ if (existsSync(STOP_FILE))
     "This build loop run was stopped (.loop/stop). Don't start anything new and don't retry: report what you have done and what is left, and finish.",
   )
 
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
+const ctx = () => ({
+  cwd: call.cwd ?? process.cwd(),
+  worktree: runWorktree(),
+  mainRoot: MAIN_ROOT,
+  loopDir: LOOP_DIR,
+  home: homedir(),
+})
+
+if (WRITE_TOOLS.has(tool)) {
+  if (!loopRole) process.exit(0)
+  const reason = writeRefusal(call.tool_input?.file_path ?? call.tool_input?.notebook_path, role, ctx())
+  if (reason) refuse(reason)
+  process.exit(0)
+}
+if (tool !== 'Bash') process.exit(0)
+
 // A polling loop outlives the agent's command timeout and keeps running as an
 // orphan.
 if (/\b(until|while)\b[\s\S]*\bdo\b[\s\S]*\bsleep\b/.test(command))
@@ -79,11 +114,16 @@ if (/\b(until|while)\b[\s\S]*\bdo\b[\s\S]*\bsleep\b/.test(command))
 if (!loopRole) process.exit(0)
 const config = loopConfig()
 const name = role.slice(5)
+const where = ctx()
 
-if (invokesForbidden(command, config))
+const forbidden = forbiddenReason(command, config, where)
+if (forbidden)
   refuse(
-    'No agent in the build loop runs this: it touches a protected branch, production, a shared database or a release, or it throws work away. Say in your result what you needed it for, and the lead will decide.',
+    `No agent in the build loop runs this: ${forbidden}. The loop never touches a protected branch, production, a shared database, a release or the keys, and never throws work away. To search the repo, use rg (it skips hidden and ignored files) or leave each keys file out with --exclude. Say in your result what you needed it for, and the lead will decide.`,
   )
+
+const written = shellWriteRefusal(command, where, config)
+if (written) refuse(written)
 
 if (!HEAVY_ROLES.has(role) && invokesHeavy(command, config))
   refuse(
@@ -91,22 +131,13 @@ if (!HEAVY_ROLES.has(role) && invokesHeavy(command, config))
   )
 
 // A role's own outward commands (roleCommands) pass; every other outward
-// segment of the same command line is still refused.
-const own = (config.roleCommands[role] ?? []).map(bare)
-const outward = segments(command).filter(
-  (segment) =>
-    invokesOutward(segment, config) &&
-    !own.some((p) => segment === p || segment.startsWith(`${p} `)),
-)
-if (role !== 'loop-approver' && outward.length)
+// command of the same line is still refused.
+if (role !== 'loop-approver' && outwardRuns(command, config, config.roleCommands[role] ?? []).length)
   refuse(
     `Only the approver pushes, merges, reverts or comments on the pull request. A ${name} leaves that to it: say in your result what you needed.`,
   )
 
-if (
-  !COMMIT_ROLES.has(role) &&
-  segments(command).some((segment) => /^git\s+commit\b/.test(segment))
-)
+if (!COMMIT_ROLES.has(role) && invokesCommit(command))
   refuse(`A ${name} doesn't commit: the integrator commits each wave once the checks pass.`)
 
 process.exit(0)

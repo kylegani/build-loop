@@ -16,17 +16,42 @@
 //                failure in a file the change never touched is often a timer
 //                or a race.
 // Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check], flaky?: [file] }.
-import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+//
+// Every check runs at the root of the worktree the command was started in
+// (any folder inside it), even when the script itself is another checkout's
+// copy of this repository, so the checks always judge the run's own code.
+// {port} in a command is that worktree's port (.loop/port, see
+// scripts/loop/lib/port.mjs), also passed as LOOP_PORT.
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, realpathSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { takeHeavyLock } from './lib/heavy-lock.mjs'
-import { ROOT, loopConfig } from './lib/loop-config.mjs'
+import { MAIN_ROOT, ROOT as SCRIPT_ROOT, loopConfig } from './lib/loop-config.mjs'
+import { DEFAULT_PORTS, pickPort, recordedPort, usesPort, withPort } from './lib/port.mjs'
 
 const arg = (name) => {
   const i = process.argv.indexOf(`--${name}`)
   return i === -1 ? undefined : process.argv[i + 1]
 }
+const real = (path) => (existsSync(path) ? realpathSync(path) : path)
+/** The checkout the command was started in, when it belongs to this repository; else this script's. */
+function worktreeRoot() {
+  try {
+    const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    const top = git(['rev-parse', '--show-toplevel'], process.cwd())
+    const common = dirname(resolve(top, git(['rev-parse', '--git-common-dir'], top)))
+    if (real(common) === real(MAIN_ROOT)) return real(top)
+  } catch {
+    // not in a checkout of this repository
+  }
+  return SCRIPT_ROOT
+}
+const ROOT = worktreeRoot()
 const config = loopConfig()
+const port =
+  recordedPort(ROOT) ??
+  (usesPort(config) ? await pickPort({ root: ROOT, range: config.worktree?.ports ?? DEFAULT_PORTS }) : null)
+const env = { ...process.env, ...(port ? { LOOP_PORT: String(port) } : {}) }
 const base = arg('base') ?? `origin/${config.baseBranch}`
 const only = arg('only')
   ?.split(',')
@@ -36,8 +61,8 @@ takeHeavyLock('the loop check script', { waitMs: 8 * 60 * 1000 })
 
 function sh(command, args) {
   const r = args
-    ? spawnSync(command, args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-    : spawnSync(command, { cwd: ROOT, encoding: 'utf8', shell: true, maxBuffer: 64 * 1024 * 1024 })
+    ? spawnSync(command, args, { cwd: ROOT, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+    : spawnSync(command, { cwd: ROOT, env, encoding: 'utf8', shell: true, maxBuffer: 64 * 1024 * 1024 })
   return { status: r.status ?? 1, output: `${r.stdout ?? ''}${r.stderr ?? ''}` }
 }
 const tail = (text, n = 3000) => (text.length > n ? `...${text.slice(-n)}` : text)
@@ -66,7 +91,7 @@ for (const check of config.checks) {
     skipped.push(check.name)
     continue
   }
-  let command = check.command
+  let command = withPort(check.command, port)
   if (check.files) {
     const picked = files.filter((f) => new RegExp(check.files).test(f))
     if (!picked.length) {
@@ -87,7 +112,7 @@ for (const check of config.checks) {
     failures.push({ check: check.name, command, output: tail(r.output) })
     continue
   }
-  const rerun = check.rerunFailed.command.replace('{files}', failing.map(quote).join(' '))
+  const rerun = withPort(check.rerunFailed.command, port).replace('{files}', failing.map(quote).join(' '))
   const again = sh(rerun)
   if (again.status === 0) {
     passed.push(check.name)

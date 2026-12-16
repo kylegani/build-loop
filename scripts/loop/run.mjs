@@ -7,28 +7,55 @@
 //                                          <branchPrefix><slug> off origin/<baseBranch>,
 //                                          and build its code graph when graphify is
 //                                          installed; the lead enters it before starting
-//                                          the workflow
+//                                          the workflow. Picks a free port for the
+//                                          worktree (worktree.ports in the settings),
+//                                          writes it to <worktree>/.loop/port and prints
+//                                          it as port; the settings use it as {port}
+//                                          (scripts/loop/lib/port.mjs)
 //   start     --slug s --run r [--planned '{"builder":5,"gate":6}']
 //             take the run lock (refused while another run's heartbeat is
 //             fresh), clear a stop, read the settings, what earlier runs of
-//             this slug finished, the newest lessons, and estimate the cost
+//             this slug finished, the newest lessons not marked done, and
+//             estimate the cost. Returns the open retro proposals, and a
+//             warning for each problem a proposal names that came back in
+//             another run. Refuses a copy of the loop whose files differ
+//             from what install.mjs recorded, or are missing
 //   heartbeat --run r                      keep the lock fresh
-//   state     --slug s --json '{...}'      record task results (merged)
-//   save      --slug s --name report.md    write stdin to a file in the run folder
+//   state     --slug s --json '{...}'      record task results (merged) and commit
+//             --json-file .loop/x.json     state.json alone, so the worktree is clean for
+//             [--sha256 <hex>]             the push; or read them from a file in .loop/
+//                                          and remove it. --sha256 refuses a file whose
+//                                          text isn't what the workflow wrote.
+//                                          gates (each gate's verdict and commit) merge by
+//                                          gate. Prints { ok, path, committed, stopped,
+//                                          context } (context: what the run has read) or
+//                                          { ok: false, reason }
+//   save      --slug s --name report.md    write stdin to a file in the run folder; or
+//             --json-file .loop/x.json     take {"text"} from a file in .loop/; --commit
+//             [--sha256 <hex>] [--commit]  commits it; --sha256 as for state
+//   save      --slug s --run r --proposals append the retro's typed proposals, {"proposals":
+//             --json-file .loop/x.json     [...]}, to docs/build-loop/proposals.json with
+//             [--sha256 <hex>] [--commit]  ids, the run and the date (lib/proposals.mjs);
+//                                          refuses any that isn't typed
+//   proposals --close p1,p2 --by <ref>     close proposals a check now covers, and mark
+//             [--commit]                   the lessons they name done
 //   usage                                  what the running run has read so far
 //   stop      [--reason "..."]             ask every agent to wind down
 //   finish    --slug s --run r [--flow f] [--dir d]
 //                                          kill what the run's agents left running,
 //                                          release locks, write the cost report
-import { execFileSync, execSync } from 'node:child_process'
+import { execFileSync, execSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import {
   COSTS_FILE,
   HEAVY_LOCK,
   LESSONS_FILE,
   LOOP_DIR,
+  LOOP_DOCS,
   MAIN_ROOT,
+  MANIFEST,
   ROOT,
   RUNS_DIR,
   RUN_LOCK,
@@ -37,12 +64,43 @@ import {
   alive,
   isHeavy,
   loopConfig,
+  manifestDrift,
 } from './lib/loop-config.mjs'
+import { DEFAULT_PORTS, pickPort, recordedPort, screensWithPort, withPort } from './lib/port.mjs'
+import {
+  appended,
+  markLessonsDone,
+  openProposals,
+  problemsWith,
+  readProposals,
+  repeatWarnings,
+  writeProposals,
+} from './lib/proposals.mjs'
 
 const [command, ...rest] = process.argv.slice(2)
 const opt = (name) => {
   const i = rest.indexOf(`--${name}`)
   return i === -1 ? undefined : rest[i + 1]
+}
+// Reads a payload file the workflow had written in .loop/, and removes it.
+// Refuses any path outside .loop/. With --sha256 it also refuses a file whose
+// text isn't what the workflow wrote: a runner once shortened a payload by
+// hand before passing it on. A trailing newline added on the way is ignored.
+const sha256 = (text) => createHash('sha256').update(text).digest('hex')
+const readLoopFile = (file) => {
+  const full = resolve(ROOT, file)
+  if (!full.startsWith(join(ROOT, '.loop') + sep))
+    out({ ok: false, reason: `--json-file must be inside .loop/, not ${file}.` })
+  if (!existsSync(full)) out({ ok: false, reason: `${file} doesn't exist.` })
+  const raw = readFileSync(full, 'utf8')
+  rmSync(full, { force: true })
+  const wanted = opt('sha256')?.toLowerCase()
+  if (wanted && sha256(raw) !== wanted && sha256(raw.replace(/\s+$/, '')) !== wanted)
+    out({
+      ok: false,
+      reason: `${file} doesn't match --sha256 ${wanted} (it hashes to ${sha256(raw)}), so it was changed on the way. Nothing was saved; write the payload again.`,
+    })
+  return raw
 }
 const out = (value) => {
   console.info(JSON.stringify(value, null, 2))
@@ -53,11 +111,13 @@ const readJson = (path, fallback) =>
 mkdirSync(LOOP_DIR, { recursive: true })
 
 const statePath = (slug) => join(RUNS_DIR, slug, 'state.json')
+const PROPOSALS_FILE = join(LOOP_DOCS, 'proposals.json')
+// A lesson marked "- [done]" has a check now, so agents no longer read it.
 const lessons = () =>
   existsSync(LESSONS_FILE)
     ? readFileSync(LESSONS_FILE, 'utf8')
         .split('\n')
-        .filter((l) => l.startsWith('- '))
+        .filter((l) => l.startsWith('- ') && !l.startsWith('- [done]'))
         .slice(-20)
     : []
 
@@ -95,19 +155,38 @@ const hasGraph = (dir) => existsSync(join(dir, 'graphify-out', 'graph.json'))
 const git = (args, cwd = ROOT) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
-if (command === 'usage') {
+/**
+ * Commits one file of the run folder alone, whatever else is changed or
+ * staged. Returns { committed } or { reason } when git refused.
+ */
+function commitRunFile(path, slug, name, plain = `Save the ${slug} run's ${name}`) {
+  const { commitStyle, commitTrailer } = loopConfig()
+  const subject = commitStyle === 'conventional' ? `chore(loop): ${plain[0].toLowerCase()}${plain.slice(1)}` : plain
+  const message = `${subject}${commitTrailer ? `\n\n${commitTrailer}` : ''}`
+  const step = (args) => spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' })
+  const added = step(['add', '--', path])
+  if (added.status !== 0) return { reason: `git add failed: ${added.stderr.slice(0, 300)}` }
+  if (!step(['diff', '--cached', '--name-only', '--', path]).stdout.trim()) return { committed: false }
+  const done = step(['commit', '-q', '-m', message, '--', path])
+  if (done.status !== 0) return { reason: `git commit failed: ${`${done.stdout}${done.stderr}`.slice(0, 300)}` }
+  return { committed: true }
+}
+
+/** What the running run has read so far, from its transcripts; 0 when they can't be read. */
+function spentSoFar() {
   try {
-    out(
-      JSON.parse(
-        execFileSync('node', [join(ROOT, 'scripts/loop/cost.mjs'), '--latest', '--peek'], {
-          encoding: 'utf8',
-        }),
-      ),
+    return JSON.parse(
+      execFileSync('node', [join(ROOT, 'scripts/loop/cost.mjs'), '--latest', '--peek'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
     )
   } catch (error) {
-    out({ context: 0, error: String(error.message).slice(0, 200) })
+    return { context: 0, error: String(error.message).slice(0, 200) }
   }
 }
+
+if (command === 'usage') out(spentSoFar())
 
 if (command === 'worktree') {
   const config = loopConfig()
@@ -160,6 +239,9 @@ if (command === 'worktree') {
       })
     }
   }
+  // Each worktree serves on its own port, so a preview never shoots another
+  // checkout's server. A worktree made again keeps the port it had.
+  const port = await pickPort({ root: path, slug, range: config.worktree?.ports ?? DEFAULT_PORTS })
   // The code graph builders read in their prepared reading (context.mjs). A
   // run without it still works, so a missing graphify or a failed build is
   // reported and never stops the run.
@@ -177,6 +259,8 @@ if (command === 'worktree') {
     path,
     branch,
     graph,
+    port,
+    ...(port ? {} : { note: `Every port in worktree.ports (${(config.worktree?.ports ?? DEFAULT_PORTS).join('-')}) is taken, so this worktree has none.` }),
     next: 'Enter it (EnterWorktree with this path), then run the workflow by scriptPath from there.',
   })
 }
@@ -184,7 +268,7 @@ if (command === 'worktree') {
 if (command === 'start') {
   // The loop's own scripts must parse: a broken edit stops a run here, not at
   // teardown.
-  for (const file of ['run.mjs', 'guard.mjs', 'graph-nudge.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs']) {
+  for (const file of ['run.mjs', 'guard.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs', 'deploy-checklist.mjs', 'lib/port.mjs']) {
     try {
       execFileSync('node', ['--check', join(ROOT, 'scripts/loop', file)], { stdio: 'pipe' })
     } catch (error) {
@@ -194,6 +278,21 @@ if (command === 'start') {
       })
     }
   }
+  // One copy of the loop: it changes only in its own repo. A copy edited by
+  // hand runs differently from every other one with nothing to show it
+  // (review, finding 10). A copy installed before the manifest existed gets a
+  // warning until it is installed again.
+  const warnings = []
+  const drift = manifestDrift(ROOT)
+  if (!drift)
+    warnings.push(
+      `This copy of the loop has no ${MANIFEST}, so nothing shows whether its files were changed by hand. Install it again from the build loop's repo (node install.mjs <this repo> --force) to record one.`,
+    )
+  else if (drift.changed.length || drift.missing.length)
+    out({
+      ok: false,
+      reason: `This copy of the loop differs from the build loop${drift.commit ? ` at ${drift.commit.slice(0, 12)}` : ''}.${drift.changed.length ? ` Changed: ${drift.changed.join(', ')}.` : ''}${drift.missing.length ? ` Missing: ${drift.missing.join(', ')}.` : ''} The loop changes only in its own repo, so every copy stays the same. Install it again from there (node install.mjs <this repo> --force), or send this change back first: from the build loop's repo run node install.mjs --sync <this repo>, review the diff and open a pull request there.`,
+    })
   const slug = opt('slug')
   const run = opt('run')
   const config = loopConfig()
@@ -233,8 +332,17 @@ if (command === 'start') {
     .map(([id]) => id)
   const cost = estimate(opt('planned') ? JSON.parse(opt('planned')) : {})
   const { configured, ...settings } = config
+  const proposals = readProposals(PROPOSALS_FILE)
+  // The worktree's port, filled into the settings the workflow reads, so its
+  // prompts name the address this run serves on.
+  const port = recordedPort(ROOT)
+  if (port) {
+    settings.screens = screensWithPort(settings.screens, port)
+    settings.checks = (settings.checks ?? []).map((c) => ({ ...c, command: withPort(c.command, port) }))
+  }
   out({
     ok: true,
+    port,
     config: settings,
     done,
     openFollowUps: state.followUps ?? [],
@@ -250,7 +358,11 @@ if (command === 'start') {
       .filter(([id, t]) => t.status !== 'done' && !id.startsWith('follow-'))
       .map(([id]) => id),
     graph: config.graph !== false && hasGraph(ROOT),
+    // Each gate's last verdict, findings and gated commit.
+    gates: state.gates ?? {},
     lessons: lessons(),
+    openProposals: openProposals(proposals),
+    warnings: [...warnings, ...repeatWarnings(proposals)],
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
   })
 }
@@ -264,30 +376,128 @@ if (command === 'heartbeat') {
 
 if (command === 'state') {
   const slug = opt('slug')
+  if (!slug || !/^[\w.-]+$/.test(slug))
+    out({ ok: false, reason: 'Pass --slug with letters, digits, dots, dashes or underscores only.' })
   const path = statePath(slug)
   const state = readJson(path, { tasks: {} })
-  const update = JSON.parse(opt('json') ?? '{}')
+  // --json-file reads the update from a file in .loop/ and removes it. The
+  // workflow sends the state that way because the session's shell check
+  // refuses a --json argument holding a backslash, and every task brief has one.
+  const file = opt('json-file')
+  const raw = file ? readLoopFile(file) : (opt('json') ?? '{}')
+  let update
+  try {
+    update = JSON.parse(raw.trim() || '{}')
+  } catch (error) {
+    out({ ok: false, reason: `The state update isn't JSON: ${String(error.message).slice(0, 200)}` })
+  }
   Object.assign(state.tasks, update.tasks ?? {})
   if (update.followUps) state.followUps = update.followUps
   if (update.pendingTasks) state.pendingTasks = update.pendingTasks
+  // Each gate's last verdict and the commit it judged, so a later pass of
+  // this slug reviews only what changed since.
+  if (update.gates) state.gates = { ...(state.gates ?? {}), ...update.gates }
   state.updated = new Date().toISOString()
   mkdirSync(join(RUNS_DIR, slug), { recursive: true })
   writeFileSync(path, JSON.stringify(state, null, 2) + '\n')
   const lock = readJson(RUN_LOCK, null)
   if (lock) writeFileSync(RUN_LOCK, JSON.stringify({ ...lock, heartbeat: new Date().toISOString() }))
-  out({ ok: true, path: relative(ROOT, path), stopped: existsSync(STOP_FILE) })
+  // Committed here, so a push after a wave never finds state.json changed.
+  // Every run without this reached the gates with no CI run.
+  const commit = commitRunFile(path, slug, 'state')
+  if (commit.reason)
+    out({ ok: false, path: relative(ROOT, path), reason: `state.json was written but not committed: ${commit.reason}` })
+  // The spend so far comes back with every save, so the loop checks its budget
+  // after a wave without a separate usage call.
+  const { context = 0 } = spentSoFar()
+  out({ ok: true, path: relative(ROOT, path), committed: commit.committed, stopped: existsSync(STOP_FILE), context })
+}
+
+if (command === 'save' && rest.includes('--proposals')) {
+  // The retro's typed proposals, appended to docs/build-loop/proposals.json for
+  // the loop's maintainer. The workflow sends them through a .loop/ file like
+  // the state.
+  const slug = opt('slug')
+  const run = opt('run')
+  if (!slug || !/^[\w.-]+$/.test(slug) || !run)
+    out({ ok: false, reason: 'Pass --slug (letters, digits, dots, dashes or underscores) and --run.' })
+  let proposals
+  try {
+    proposals = JSON.parse(readLoopFile(opt('json-file') ?? '')).proposals
+  } catch (error) {
+    out({ ok: false, reason: `The payload isn't JSON with a "proposals" list: ${String(error.message).slice(0, 200)}` })
+  }
+  const wrong = problemsWith(proposals)
+  if (wrong.length) out({ ok: false, reason: `Nothing was saved: ${wrong.join('; ')}.` })
+  const { list, added } = appended(readProposals(PROPOSALS_FILE), proposals, { run, slug, date: new Date().toISOString() })
+  writeProposals(PROPOSALS_FILE, list)
+  let committed = false
+  if (rest.includes('--commit')) {
+    const commit = commitRunFile(PROPOSALS_FILE, slug, 'proposals')
+    if (commit.reason) out({ ok: false, path: relative(ROOT, PROPOSALS_FILE), reason: `proposals.json was written but not committed: ${commit.reason}` })
+    committed = commit.committed
+  }
+  out({ ok: true, path: relative(ROOT, PROPOSALS_FILE), ids: added.map((p) => p.id), committed })
+}
+
+if (command === 'proposals') {
+  // Closes proposals a check now covers (the loop-maintain skill's pull
+  // request, once merged and installed), and marks the lessons they name done.
+  const ids = (opt('close') ?? '').split(',').map((id) => id.trim()).filter(Boolean)
+  const by = opt('by')
+  if (!ids.length || !by) out({ ok: false, reason: 'Pass --close with proposal ids (p1,p2) and --by with what closed them.' })
+  const list = readProposals(PROPOSALS_FILE)
+  const unknown = ids.filter((id) => !list.some((p) => p.id === id))
+  if (unknown.length) out({ ok: false, reason: `${relative(ROOT, PROPOSALS_FILE)} holds no ${unknown.join(', ')}.` })
+  const date = new Date().toISOString()
+  const closing = list.filter((p) => ids.includes(p.id))
+  writeProposals(
+    PROPOSALS_FILE,
+    list.map((p) => (ids.includes(p.id) ? { ...p, status: 'closed', closedBy: by, closed: date } : p)),
+  )
+  let marked = 0
+  const named = closing.map((p) => p.lesson).filter(Boolean)
+  if (named.length && existsSync(LESSONS_FILE)) {
+    const done = markLessonsDone(readFileSync(LESSONS_FILE, 'utf8'), named)
+    writeFileSync(LESSONS_FILE, done.text)
+    marked = done.marked
+  }
+  if (rest.includes('--commit'))
+    for (const [path, name] of [[PROPOSALS_FILE, 'proposals'], ...(marked ? [[LESSONS_FILE, 'lessons']] : [])]) {
+      const commit = commitRunFile(path, null, name, `Close proposals ${ids.join(', ')} (${name})`)
+      if (commit.reason) out({ ok: false, reason: `${name} was written but not committed: ${commit.reason}` })
+    }
+  out({ ok: true, closed: ids, lessonsMarked: marked })
 }
 
 if (command === 'save') {
-  // An agent pipes a run file's text in:
-  // node scripts/loop/run.mjs save --slug s --name report.md <<'EOF' ... EOF
+  // The workflow writes {"text": "..."} to a file in .loop/ and passes
+  // --json-file: the session refuses heredocs, and refuses a subagent writing a
+  // report file itself. Without it the text comes on stdin. --commit commits
+  // the saved file alone, so it is in the branch before the loop pushes.
   const slug = opt('slug')
   const name = (opt('name') ?? '').replace(/[^\w.-]/g, '')
+  if (!slug || !/^[\w.-]+$/.test(slug) || !name)
+    out({ ok: false, reason: 'Pass --slug (letters, digits, dots, dashes or underscores) and --name.' })
+  const file = opt('json-file')
   let text = ''
-  for await (const chunk of process.stdin) text += chunk
+  if (file) {
+    try {
+      text = String(JSON.parse(readLoopFile(file)).text ?? '')
+    } catch (error) {
+      out({ ok: false, reason: `${file} isn't JSON with a "text" key: ${String(error.message).slice(0, 200)}` })
+    }
+  } else for await (const chunk of process.stdin) text += chunk
+  const path = join(RUNS_DIR, slug, name)
   mkdirSync(join(RUNS_DIR, slug), { recursive: true })
-  writeFileSync(join(RUNS_DIR, slug, name), text.trim() + '\n')
-  out({ ok: true, path: relative(ROOT, join(RUNS_DIR, slug, name)), chars: text.length })
+  writeFileSync(path, text.trim() + '\n')
+  let committed = false
+  if (rest.includes('--commit')) {
+    const commit = commitRunFile(path, slug, name)
+    if (commit.reason) out({ ok: false, path: relative(ROOT, path), reason: `${name} was written but not committed: ${commit.reason}` })
+    committed = commit.committed
+  }
+  out({ ok: true, path: relative(ROOT, path), chars: text.length, committed })
 }
 
 if (command === 'stop') {

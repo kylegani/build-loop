@@ -1,6 +1,6 @@
 {
   "name": "build-loop",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "A build loop for Claude Code: spec, research, build in waves or with one owner per task, check, review, fix once, then merge or hand back.",
   "license": "MIT",

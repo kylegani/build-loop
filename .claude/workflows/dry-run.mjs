@@ -1,137 +1,22 @@
 // Dry run of the build loop with stub agents: no tokens, a few milliseconds.
 // Each scenario runs the real build-loop.js with agents that return canned
 // results, and checks one behaviour: the agent cap, waves and dependencies,
-// previews, research, follow-ups, partial builds, the stop switch, the budget,
-// the run lock, audit mode, script checks before gates, one fix round, the
-// approver's merge and hand-back rules, teardown on every exit, the owner
-// flow, the saved task graph, and fixers merged into a few groups.
+// previews, research (one researcher a task), follow-ups and their models,
+// partial builds, the stop switch, the budget read from the state save,
+// the run lock, audit mode, script checks before gates, CI on the pushed
+// commit before any gate, the fix round (pass worked out in code, planned fix
+// tasks, fixed only when a commit touched the file, exact rechecks), the
+// spec's decisions before building, runner output and payload checksums,
+// quoting, the approver's merge and hand-back rules (a certain hand-back by
+// script), teardown on every exit, the owner flow, the task graph passed as
+// args, the four gates and what a later pass reads, a gate that returns
+// nothing, what every prompt carries, and fixers merged into a few groups.
 // Run it after every change to build-loop.js (scripts/loop/self-check.mjs does):
 //   node .claude/workflows/dry-run.mjs
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-
-const loop = fileURLToPath(new URL('./build-loop.js', import.meta.url))
-const src = readFileSync(loop, 'utf8').replace(/^export const meta/m, 'const meta')
-
-const defaults = Object.fromEntries(
-  Object.entries(
-    JSON.parse(readFileSync(fileURLToPath(new URL('../../scripts/loop/lib/loop.defaults.json', import.meta.url)), 'utf8')),
-  ).filter(([k]) => k !== 'note' && !k.endsWith('Why')),
-)
-// A project with GitHub CI, screens, a merging approver and two risk areas.
-const SETTINGS = {
-  ...defaults,
-  useAgentTypes: false,
-  owner: 'Sam',
-  baseBranch: 'develop',
-  reading: { ui: [], data: [], api: [], auth: [] },
-  ci: { provider: 'github', workflowFile: '.github/workflows/ci.yml', projectPattern: '--project=(\\S+)' },
-  screens: { baseUrl: 'http://localhost:3000', roles: { admin: '.auth/admin.json', anonymous: null } },
-  approve: { mode: 'merge', smoke: 'npm run smoke' },
-  riskPaths: { money: ['billing'], access: ['auth'] },
-}
-const START = {
-  ok: true,
-  config: SETTINGS,
-  done: [],
-  lessons: [],
-  estimate: { tokens: 1, overBudget: false },
-}
-const APPROVED = {
-  outcome: 'merged',
-  prUrl: 'u',
-  mergeSha: 's',
-  failures: [],
-  tested: ['smoke'],
-  notTested: [],
-  concerns: [],
-}
-const built = (id, more = {}) => ({ id, status: 'done', changedFiles: [], notes: 'ok', conventions: [], followUps: [], ...more })
-const finding = { severity: 'major', where: 'src/x.ts:4', problem: 'p', evidence: 'e', fix: 'f' }
-
-function stubs(behaviour = {}) {
-  const state = { running: 0, peak: 0, calls: [], logs: [], prompts: {}, models: {} }
-  let checksRun = 0
-  const agent = async (prompt, opts) => {
-    state.running += 1
-    state.peak = Math.max(state.peak, state.running)
-    state.calls.push(opts.label)
-    state.prompts[opts.label] = prompt
-    state.models[opts.label] = opts.model ?? null
-    await new Promise((r) => setTimeout(r, 2 + (prompt.length % 5)))
-    state.running -= 1
-    const l = opts.label
-    const stdout = (value) => ({ stdout: JSON.stringify(value) })
-    if (l === 'control:start') return stdout(behaviour.start ?? START)
-    if (l.startsWith('control:state')) return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave) })
-    if (l === 'control:finish') return stdout({ ok: true, killed: [] })
-    if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
-    if (l.startsWith('control:checks')) {
-      checksRun += 1
-      const failing = behaviour.checksFail === 'always' || (behaviour.checksFail === 'once' && checksRun === 1)
-      return stdout(
-        failing
-          ? { ok: false, failures: [{ check: 'typecheck', output: 'error TS2322 in src/x.ts' }], passed: [], skipped: [] }
-          : { ok: true, failures: [], passed: ['typecheck'], skipped: [] },
-      )
-    }
-    if (/^control:.*-pr$/.test(l)) return stdout({ ok: true, url: 'https://github.com/x/pull/1', number: 1 })
-    if (/^control:.*-ci-\d+$/.test(l)) return stdout({ ok: true, state: behaviour.ci ?? 'pass', failing: [] })
-    if (l === 'control:matrix') return stdout({ ok: true, missing: behaviour.missing ?? [] })
-    if (l === 'control:risk') return stdout({ ok: true, reasons: behaviour.risk ?? [] })
-    if (l.startsWith('recheck:'))
-      return {
-        gate: l.slice(8),
-        pass: !behaviour.stuckGate,
-        summary: 'fixed',
-        findings: behaviour.stuckGate ? [finding] : [],
-        followUps: ['elsewhere'],
-      }
-    if (l.startsWith('own:')) {
-      const id = l.slice(4).replace(/(-pass\d+)?(-retry)?$/, '')
-      if (behaviour.owner) return behaviour.owner(id, l)
-      return { tasks: [built(id)], checks: 'checks pass' }
-    }
-    if (l.startsWith('review:')) return { gate: 'review', pass: !behaviour.reviewFinds, summary: 's', findings: behaviour.reviewFinds ? [finding] : [] }
-    if (l === 'load-tasks') return { tasks: behaviour.savedTasks ?? [] }
-    if (l.startsWith('build:')) {
-      const id = l.slice(6).replace(/-retry$/, '')
-      const custom = behaviour.build?.[id]
-      if (typeof custom === 'function') return custom(state)
-      return built(id)
-    }
-    if (l.startsWith('research:'))
-      return { doc: `docs/build-loop/research/x/${l.slice(9)}.md`, decision: 'd', sources: ['https://example.com/docs (v1)'] }
-    if (l.startsWith('gate:') || l.startsWith('preview:') || l.startsWith('audit:'))
-      return {
-        gate: l,
-        pass: behaviour.failGate !== l && behaviour.stuckGate !== l,
-        summary: 's',
-        findings: behaviour.failGate === l && behaviour.gateFindings ? behaviour.gateFindings : [finding],
-      }
-    if (l.startsWith('integrate')) return { gate: 'checks', pass: true, summary: 'ok', findings: [] }
-    if (l.startsWith('fix')) return { fixed: [], notFixed: [], changedFiles: [] }
-    if (l === 'document') return { recorded: [], reportPath: 'r', report: 'r' }
-    if (l.startsWith('approve')) return behaviour.approve ? behaviour.approve(l) : APPROVED
-    if (l === 'retro') return { lessons: [], proposals: [] }
-    return null
-  }
-  return { state, agent }
-}
-
-async function runLoop(args, behaviour) {
-  const { state, agent } = stubs(behaviour)
-  const parallel = (thunks) => Promise.all(thunks.map((t) => t().catch(() => null)))
-  const fn = new Function('args', 'agent', 'parallel', 'phase', 'log', 'budget', 'workflow', `return (async()=>{${src}})()`)
-  let out = null
-  let error = null
-  try {
-    out = await fn(args, agent, parallel, () => {}, (m) => state.logs.push(m), {}, null)
-  } catch (e) {
-    error = e
-  }
-  return { out, error, ...state }
-}
+import { APPROVED, SETTINGS, START, built, finding, runLoop } from './dry-run-stubs.mjs'
 
 const task = (id, more = {}) => ({
   id,
@@ -153,6 +38,8 @@ const check = (name, ok) => {
 const VERIFY = ['build', 'verify']
 const ALL = ['build', 'verify', 'document', 'approve']
 const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...more } } })
+// A certain hand-back is written by the loop and posted by script, with no approver agent.
+const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['control:handback-save']) || ''
 
 {
   const r = await runLoop({
@@ -163,7 +50,7 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   check('never more than 2 agents at once', r.peak <= 2)
   check('e builds after a to d', r.calls.indexOf('build:e') > r.calls.indexOf('build:d'))
   check('teardown runs', r.calls.includes('control:finish'))
-  check('readiness reviewers run', r.calls.includes('gate:readiness-scale') && r.calls.includes('gate:readiness-access'))
+  check('the access gate runs', r.calls.includes('gate:access'))
   check(
     'every wave is checked and committed by an integrator',
     r.calls.filter((c) => c.startsWith('integrate:wave-')).length >= 2 && /commit/.test(r.prompts['integrate:wave-1']),
@@ -194,8 +81,8 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
 {
   const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a', { areas: ['api'], ui: false })] })
   check(
-    "the api gate runs when a task touches the API, and the ui gate doesn't without a screen",
-    r.calls.includes('gate:api') && !r.calls.includes('gate:ui'),
+    "the API checks join the access gate when a task touches the API, and the ui gate doesn't run without a screen",
+    !r.calls.includes('gate:api') && /removed or renamed field/.test(r.prompts['gate:access'] || '') && !r.calls.includes('gate:ui'),
   )
 }
 {
@@ -205,8 +92,45 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
 {
   const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { ci: 'pending' })
   check(
-    'CI is waited on in pieces, then the gates read what finished',
-    r.calls.filter((c) => /^control:verify-ci-\d+$/.test(c)).length === 9 && r.logs.some((m) => m.startsWith('CI still running')),
+    'CI is waited on in pieces, and the gates never start without its result',
+    r.calls.filter((c) => /^control:verify-ci-\d+$/.test(c)).length === 9 &&
+      r.logs.some((m) => /Verify stopped before the gates: CI had no result/.test(m)) &&
+      !r.calls.some((c) => c.startsWith('gate:')),
+  )
+}
+{
+  // ship.mjs refused every push while the state file was uncommitted, the run
+  // carried on with CI as "error", and the tests gate reported that CI never ran
+  // (Minerva, first slice, all four passes).
+  const r = await runLoop(
+    { goal: 'g', stages: ALL, tasks: [task('a')] },
+    { prFails: 'The worktree has uncommitted changes; the integrator commits before a push' },
+  )
+  check(
+    'a push that fails stops Verify with its reason, and no gate starts',
+    !r.calls.some((c) => c.startsWith('gate:') || c.startsWith('fix:')) &&
+      r.logs.some((m) => /Verify stopped before the gates: .*uncommitted changes/.test(m)) &&
+      /uncommitted changes/.test(r.out.verifyStopped || ''),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { failGate: 'gate:ui', prFails: 'git push failed: rejected', prFailsOn: 'fix-r1-pr' },
+  )
+  check(
+    'a push that fails after the fix round skips the rechecks and leaves the gate failing',
+    !r.calls.some((c) => c.startsWith('recheck:')) &&
+      r.logs.some((m) => /Rechecks skipped after fix round 1: The branch was not pushed: git push failed/.test(m)) &&
+      r.out.gates.some((g) => g.gate === 'ui' && !g.pass),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { ciSha: (n) => (n === 1 ? 'c0' : 'c1') })
+  const firstGate = r.calls.findIndex((c) => c.startsWith('gate:'))
+  check(
+    'a CI result for an older commit is waited past until CI reports on the pushed one',
+    r.calls.indexOf('control:verify-ci-2') > -1 && r.calls.indexOf('control:verify-ci-2') < firstGate && r.out.ci.sha === 'c1',
   )
 }
 {
@@ -248,20 +172,40 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
     tasks: [task('a', { research: [{ kind: 'design', question: 'q' }, { kind: 'convention', question: 'q2' }] })],
   })
   check(
-    'each research question is answered before the task builds',
-    r.calls.indexOf('research:a-1') < r.calls.indexOf('build:a') && r.calls.indexOf('research:a-2') < r.calls.indexOf('build:a'),
+    "a task's research questions are answered before it builds",
+    r.calls.indexOf('research:a') > -1 && r.calls.indexOf('research:a') < r.calls.indexOf('build:a'),
   )
   check(
     'framework conventions come from the official docs for the installed version',
-    /official documentation/.test(r.prompts['research:a-2']) && /version this repo has installed/.test(r.prompts['research:a-2']),
+    /official documentation/.test(r.prompts['research:a']) && /version this repo has installed/.test(r.prompts['research:a']),
   )
   check(
     'design research without reference tools falls back to web search',
-    /web search for real, shipped products/.test(r.prompts['research:a-1']),
+    /web search for real, shipped products/.test(r.prompts['research:a']),
   )
   check(
     'a builder reads its research decisions',
-    /--research docs\/build-loop\/research\/x\/a-1\.md,docs\/build-loop\/research\/x\/a-2\.md/.test(r.prompts['build:a']),
+    /--research docs\/build-loop\/research\/x\/a\.md /.test(r.prompts['build:a']),
+  )
+}
+{
+  // 14 research questions in Minerva's first feature meant 14 researchers, each
+  // re-reading the same task (review, DELETE OR MERGE).
+  const research = [
+    { kind: 'convention', question: 'How does the router do redirects?' },
+    { kind: 'vendor', question: 'What does the mail API return on a bounce?' },
+    { kind: 'practice', question: 'How long should a code last?' },
+  ]
+  const r = await runLoop({ goal: 'g', stages: ['research', 'build'], tasks: [task('a', { research })] })
+  const p = r.prompts['research:a'] || ''
+  check(
+    'a task gets one researcher for at most two questions, and the dropped one is logged',
+    r.calls.filter((c) => c.startsWith('research:')).length === 1 &&
+      /router do redirects/.test(p) &&
+      /bounce/.test(p) &&
+      !/How long should a code last/.test(p) &&
+      r.logs.some((m) => /a: 3 research questions; only the first two are answered/.test(m)) &&
+      /--research docs\/build-loop\/research\/x\/a\.md /.test(r.prompts['build:a'] || ''),
   )
 }
 {
@@ -269,7 +213,7 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
     { goal: 'g', stages: ['research'], tasks: [task('a', { research: [{ kind: 'design', question: 'q' }] })] },
     withSettings({ design: { referenceTools: ['mcp__refs__search_screens'] } }),
   )
-  check('design research uses the reference tools the machine has', /mcp__refs__search_screens/.test(r.prompts['research:a-1']))
+  check('design research uses the reference tools the machine has', /mcp__refs__search_screens/.test(r.prompts['research:a']))
 }
 {
   const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [] })
@@ -441,29 +385,52 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   check('without GitHub the approver hands back and writes its verdict to the run folder', /Mode: hand-back/.test(r.prompts.approve) && /handback\.md/.test(r.prompts.approve))
 }
 {
-  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { risk: ['money: src/billing/x.ts'] })
+  // With a hand-back certain, the Opus approver still re-read the diff: 4.8M
+  // tokens over Minerva's four passes (review, finding 13).
+  const r = await runLoop(
+    { goal: 'g', stages: ALL, tasks: [task('a')] },
+    { risk: ['money: src/billing/x.ts'], ...withSettings({ useAgentTypes: true }) },
+  )
+  const comment = r.prompts['control:handback-comment'] || ''
   check(
-    'a change that touches a risk path is handed back, never merged',
-    /Mode: hand-back/.test(r.prompts.approve) && /money: src\/billing/.test(r.prompts.approve),
+    'a change that touches a risk path is handed back by script, with no approver agent',
+    /money: src\/billing/.test(handback(r)) &&
+      /run\.mjs save --slug change --name handback\.md --json-file \.loop\/handback\.json --commit --sha256 [0-9a-f]{64}/.test(handback(r)) &&
+      /ship\.mjs comment --slug change --body-file docs\/build-loop\/runs\/change\/handback\.md/.test(comment) &&
+      r.types['control:handback-comment'] === 'loop-approver' &&
+      r.models['control:handback-comment'] === 'haiku' &&
+      r.out.approval.outcome === 'handed-back' &&
+      r.out.approval.concerns.some((c) => /money/.test(c)),
   )
 }
 {
-  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { stuckGate: 'gate:security' })
-  check(
-    'a gate still failing after the fix round is handed back',
-    /Mode: hand-back/.test(r.prompts.approve) && /Gate security fails/.test(r.prompts.approve),
-  )
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { stuckGate: 'gate:access' })
+  check('a gate still failing after the fix round is handed back by script', /Gate access fails/.test(handback(r)))
 }
 {
   const r = await runLoop(
     { goal: 'g', stages: ALL, tasks: [task('a')] },
     { build: { a: () => built('a', { followUps: [{ file: 'docs/design.md', change: '13px or 14px?', decision: true }] }) } },
   )
-  check('an open decision is handed back', /Mode: hand-back/.test(r.prompts.approve) && /Decision open/.test(r.prompts.approve))
+  check('an open decision is handed back by script', /Decision open/.test(handback(r)))
 }
 {
   const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { ci: 'fail' })
-  check('failing CI is handed back', /Mode: hand-back/.test(r.prompts.approve) && /CI is fail/.test(r.prompts.approve))
+  check('failing CI is handed back by script', /CI is fail/.test(handback(r)))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ALL, tasks: [task('a')] },
+    { risk: ['money: src/billing/x.ts'], ...withSettings({ ci: { provider: 'none' } }) },
+  )
+  check(
+    'without GitHub a certain hand-back is saved to the run folder and nothing is posted',
+    /money/.test(handback(r)) && !r.calls.includes('control:handback-comment'),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, withSettings({ approve: { mode: 'hand-back' } }))
+  check('in hand-back mode with nothing else open, the approver still reads the change', r.calls.includes('approve'))
 }
 {
   const failure = { severity: 'blocker', where: 'src/x.ts', problem: '500 after merge', evidence: 'log', fix: 'f' }
@@ -499,7 +466,7 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
     { goal: 'g', stages: ALL, tasks: [task('a'), task('b', { dependsOn: ['a'] }), task('c')] },
     { build: { a: () => built('a', { status: 'blocked', notes: '' }) } },
   )
-  check('work left unbuilt is handed back', /Mode: hand-back/.test(r.prompts.approve) && /Not built: a, b/.test(r.prompts.approve))
+  check('work left unbuilt is handed back by script', /Not built: a, b/.test(handback(r)))
 }
 {
   const r = await runLoop(
@@ -534,7 +501,7 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
     stages: ['research', 'build', 'verify'],
     tasks: [
       task('screen', { research: [{ kind: 'design', question: 'q' }, { kind: 'convention', question: 'q' }] }),
-      task('service', { ui: false, areas: ['data'], files: ['src/notes/service.ts'] }),
+      task('service', { ui: false, areas: ['data'], files: ['src/notes/service.ts'], research: [{ kind: 'convention', question: 'q' }] }),
       task('charges', { ui: false, areas: ['data'], files: ['src/billing/charge.ts'] }),
     ],
   })
@@ -545,16 +512,40 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   )
   check('a builder on a risk path runs on Opus', r.models['build:charges'] === 'opus')
   check(
-    'design research runs on Opus, convention research on Sonnet',
-    r.models['research:screen-1'] === 'opus' && r.models['research:screen-2'] === 'sonnet',
+    'research with a design question runs on Opus, convention research alone on Sonnet',
+    r.models['research:screen'] === 'opus' && r.models['research:service'] === 'sonnet',
   )
   check(
-    'the UI and security gates run on Opus, the copy gate on Sonnet',
-    r.models['gate:ui'] === 'opus' && r.models['gate:security'] === 'opus' && r.models['gate:copy'] === 'sonnet',
+    'the UI and access gates run on Opus, the words gate on Sonnet',
+    r.models['gate:ui'] === 'opus' && r.models['gate:access'] === 'opus' && r.models['gate:words'] === 'sonnet',
   )
   check(
-    'readiness reviewers run on Opus, integrators on Sonnet',
-    r.models['gate:readiness-access'] === 'opus' && r.models['integrate:wave-1'] === 'sonnet',
+    'integrators run on Sonnet',
+    r.models['integrate:wave-1'] === 'sonnet',
+  )
+}
+{
+  // 34 of 46 builders ran on Opus, including one-edit follow-up builders,
+  // because areas and risk paths mark nearly everything (review, finding 13).
+  const small = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { areas: ['ui', 'auth'] })] },
+    { build: { a: () => built('a', { followUps: [{ file: 'src/a/x.tsx', change: 'rename' }, { file: 'src/a/y.tsx', change: 'retype' }] }) } },
+  )
+  const wide = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { areas: ['ui', 'auth'] })] },
+    { build: { a: () => built('a', { followUps: ['x', 'y', 'z'].map((n) => ({ file: `src/a/${n}.tsx`, change: 'rename' })) }) } },
+  )
+  const risky = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { files: ['src/billing'], ui: false, areas: ['data'] })] },
+    { build: { a: () => built('a', { followUps: [{ file: 'src/billing/x.ts', change: 'rename' }] }) } },
+  )
+  check(
+    'a follow-up that edits one or two files off the risk paths builds on Sonnet, even in ui or auth',
+    small.models['build:follow-1'] === 'sonnet' && small.models['build:a'] === 'opus',
+  )
+  check(
+    'a follow-up that edits three files, or one on a risk path, keeps the strong model',
+    wide.models['build:follow-1'] === 'opus' && risky.models['build:follow-1'] === 'opus',
   )
 }
 {
@@ -600,12 +591,7 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
     'an owner writes the tests first, runs the check script and commits',
     /tests .*first/.test(r.prompts['own:a']) && /checks\.mjs --base origin\/develop/.test(r.prompts['own:a']) && /Commit it/.test(r.prompts['own:a']),
   )
-  check(
-    'the owner flow runs one review gate in place of readiness, copy and docs',
-    r.calls.includes('gate:review') && !r.calls.some((l) => /^gate:(readiness|copy|docs)/.test(l)),
-  )
-  check('security still runs in the owner flow', r.calls.includes('gate:security'))
-  check('owners and the review gate run on Opus', r.models['own:a'] === 'opus' && r.models['gate:review'] === 'opus')
+  check('owners run on Opus', r.models['own:a'] === 'opus')
 }
 {
   const r = await runLoop({ goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('a', { ui: false })] }, { reviewFinds: true })
@@ -646,16 +632,63 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   check('the flow setting picks the flow when a run passes none', r.calls.includes('own:a') && !r.calls.includes('build:a'))
 }
 {
-  const r = await runLoop({ goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a', { ui: false })] }, { failGate: 'gate:review' })
+  const r = await runLoop({ goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a', { ui: false })] }, { failGate: 'gate:access' })
   check('the owner flow fixes with one fixer', r.calls.includes('fix:r1-1') && !r.calls.includes('fix:r1-2'))
 }
 
 // --- Resume, verification scope, fixers ---------------------------------------------
 {
-  const r = await runLoop({ goal: 'g', stages: ['build'] }, { savedTasks: [task('a'), task('b', { dependsOn: ['a'] })] })
+  // load-tasks had Sonnet copy tasks.json back word for word: about 35k tokens
+  // written and 77 seconds (review, finding 11). The lead passes the graph instead.
+  const r = await runLoop({ goal: 'g', stages: ['build'] })
   check(
-    'a run without the spec stage builds the task graph the spec saved',
-    r.calls.includes('load-tasks') && r.calls.includes('build:a') && r.calls.includes('build:b'),
+    'a build with no spec stage and no tasks stops before any agent, asking for tasks.json as args.tasks',
+    Boolean(r.error) && /tasks\.json/.test(r.error.message) && /args\.tasks/.test(r.error.message) &&
+      !r.calls.some((c) => c === 'load-tasks' || c.startsWith('build:')) && r.calls.includes('control:finish'),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build', ...VERIFY], tasks: [task('a'), task('b')] }, { start: { ...START, done: ['a', 'b'] } })
+  check(
+    'a rerun whose tasks were all done goes on to verify instead of stopping with nothing to build',
+    !r.error && !r.calls.includes('load-tasks') && !r.calls.includes('build:a') && r.calls.some((c) => c.startsWith('gate:')),
+  )
+}
+{
+  const spec = () => ({
+    specPath: 's',
+    decisions: [],
+    tasks: [task('a', { readiness: 'x'.repeat(50), research: [{ kind: 'convention', question: 'q' }] })],
+  })
+  const r = await runLoop({ goal: 'g', stages: ['spec', 'research'] }, { spec })
+  const graph = (r.out && r.out.taskGraph) || []
+  check(
+    'a run that stops before the build returns the task graph with its research decisions, for the next part',
+    graph.length === 1 && graph[0].id === 'a' && (graph[0].researchDocs || []).filter(Boolean).length === 1,
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a'), task('b', { brief: 'the long brief of b', dependsOn: ['a'] })] },
+    { build: { a: () => built('a', { followUps: [{ file: 'lib/other.ts', change: 'rename x' }] }) } },
+  )
+  const p = r.prompts['control:state-1'] || ''
+  const json = JSON.parse(p.slice(p.indexOf('The JSON:\n') + 'The JSON:\n'.length) || '{}')
+  check(
+    'the state save after a wave carries task statuses and new follow-up tasks, not the planned briefs',
+    json.tasks && json.tasks.b && json.tasks.b.status === 'pending' &&
+      !p.includes('the long brief of b') &&
+      (json.pendingTasks || []).map((t) => t.id).join() === 'follow-1',
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a'), task('b'), task('c', { dependsOn: ['a'] })] },
+    { spent: 99e6, ...withSettings({ budgetTokens: 40e6 }) },
+  )
+  check(
+    'the build reads its spend from the state save, with no separate usage call after each wave',
+    !r.calls.includes('control:usage') && r.calls.includes('control:state-1') && !r.calls.includes('build:c'),
   )
 }
 {
@@ -674,7 +707,7 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   check(
     'args.base moves every diff, the checks and the risk check off the base branch',
     /--base abc123/.test(r.prompts['control:checks']) &&
-      /git diff abc123\.\.\.HEAD/.test(r.prompts['gate:security']) &&
+      /git diff abc123\.\.\.HEAD/.test(r.prompts['gate:access']) &&
       /risk --slug change --base abc123/.test(r.prompts['control:risk']),
   )
 }
@@ -700,12 +733,590 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   )
 }
 {
-  const off = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] })
-  const on = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { start: { ...START, graph: true } })
-  check(
-    'agents are pointed at the code graph only when the preflight found one',
-    !/graphify/.test(off.prompts['build:a']) && /graphify affected/.test(on.prompts['build:a']),
+  // Telling agents to ask the graph didn't change the habit: 27 graph queries
+  // against 1,419 searches in Minerva's first feature (review, finding 9). The
+  // graph stays only as "what uses your files" in the prepared reading.
+  const spec = () => ({ specPath: 's', decisions: [], tasks: [task('a', { readiness: 'x'.repeat(50) })] })
+  const waves = await runLoop({ goal: 'g', stages: ['spec', 'build', 'verify'] }, { spec, start: { ...START, graph: true } })
+  const owner = await runLoop(
+    { goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a')] },
+    { start: { ...START, graph: true } },
   )
+  const prompts = [...Object.entries(waves.prompts), ...Object.entries(owner.prompts)].filter(([l]) => !l.startsWith('control:'))
+  check(
+    'no agent prompt tells agents to query the code graph, even with the graph on',
+    prompts.length > 5 && prompts.every(([, p]) => !/graphify/.test(p)) && /context\.mjs/.test(waves.prompts['build:a']),
+  )
+}
+{
+  // The categories run (22 Nov 2026) set builderChecks as objects, and the
+  // builder prompt called .replace on each one, so no builder ever started.
+  const checks = [
+    { name: 'lint', command: 'lint {files}', files: '\\.(ts|tsx)$' },
+    { name: 'tests', command: 'test {files}', files: '^app/' },
+    'fmt {files}',
+  ]
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { files: ['drizzle/', 'app/x.ts', 'e2e/y.ts'] })] },
+    withSettings({ builderChecks: checks }),
+  )
+  const p = r.prompts['build:a'] || ''
+  check(
+    'builder checks given as objects run on the files that match their pattern',
+    r.calls.includes('build:a') &&
+      p.includes('`lint app/x.ts e2e/y.ts`') &&
+      p.includes('`test app/x.ts`') &&
+      p.includes('`fmt drizzle/ app/x.ts e2e/y.ts`') &&
+      !p.includes('[object Object]'),
+  )
+  const owner = await runLoop(
+    { goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('a', { files: ['app/x.ts'] })] },
+    withSettings({ builderChecks: checks }),
+  )
+  check('the owner flow takes builder checks given as objects', /`test app\/x\.ts`/.test(owner.prompts['own:a'] || ''))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a'), task('b', { dependsOn: ['a'] })] },
+    {
+      build: {
+        a: () => {
+          throw new Error('agent refused')
+        },
+      },
+    },
+  )
+  check(
+    'a builder that throws blocks its task with the error as the reason',
+    r.logs.some((m) => /a: The builder could not start: agent refused/.test(m)) &&
+      r.out.notDone.some((n) => /^a \(blocked: The builder could not start: agent refused\)$/.test(n)),
+  )
+}
+{
+  const r = await runLoop({
+    goal: 'g',
+    stages: ['build'],
+    tasks: [task('a'), task('b', { dependsOn: ['a'] })],
+  }, { build: { a: () => built('a', { followUps: [{ file: 'lib/other.ts', change: "I couldn't place 4, so they go under Other spending" }] }) } })
+  const p = r.prompts['control:state-1'] || ''
+  const command = p.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs state')) || ''
+  check(
+    'the run state goes through a file in .loop/, so the shell command holds no quotes or backslashes',
+    /^node scripts\/loop\/run\.mjs state --slug \S+ --json-file \.loop\/state-1\.json --sha256 [0-9a-f]{64}$/.test(command) &&
+      /Write tool/.test(p) &&
+      /\{.*couldn't place.*\}/.test(p),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'document'], tasks: [task('a'), task('b', { dependsOn: ['a'] })] },
+    { stateThrows: true, ...withSettings({ useAgentTypes: true }) },
+  )
+  check(
+    'a runner that throws on saving the state is logged and the run carries on',
+    !r.error && r.calls.includes('build:b') && r.calls.includes('document') && r.logs.some((m) => /runner for "state-1" failed/.test(m)),
+  )
+  // A state save once ran as a general agent to get the Write tool, which also
+  // took it out of loop-runner's guard hook (review, 22 Nov 2026).
+  check(
+    'a state save keeps the loop-runner agent type, so the guard hook still applies',
+    r.types && r.types['control:state-1'] === 'loop-runner',
+  )
+  check(
+    'a state save that fails is logged with its reason',
+    r.logs.some((m) => /The run state was not saved \(state-1\)/.test(m)),
+  )
+}
+{
+  // The categories run's report was refused when the Document agent wrote it, so the old one stayed.
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'verify', 'document'], tasks: [task('a')] },
+    { reportText: "# Report\nI couldn't place 2 rows." },
+  )
+  const p = r.prompts['control:save-report'] || ''
+  const ciAfter = r.calls.findIndex((c, i) => i > r.calls.indexOf('control:save-report') && /^control:document-ci-/.test(c))
+  check(
+    "the loop saves and commits the Document agent's report through a .loop/ file, before CI runs again",
+    /run\.mjs save --slug \S+ --name report\.md --json-file \.loop\/report\.json --commit/.test(p) &&
+      p.includes(JSON.stringify({ text: "# Report\nI couldn't place 2 rows." })) &&
+      /don't write that file yourself/.test(r.prompts.document) &&
+      r.calls.indexOf('control:save-report') > r.calls.indexOf('document') &&
+      ciAfter > -1,
+  )
+}
+
+// --- The fix round -------------------------------------------------------------------
+const minor = (problem, where = 'app/copy.tsx:3') => ({ severity: 'minor', where, problem, evidence: 'e', fix: 'f' })
+const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity, where, problem, evidence: `seen in ${where}`, fix: 'f' })
+{
+  // Minerva's last pass: copy failed with 8 minors and no fixer got any of them.
+  const minors = Array.from({ length: 8 }, (_, i) => minor(`wordy line ${i + 1}`))
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'verify', 'document'], tasks: [task('a')] },
+    { gates: { 'gate:words': { pass: false, findings: minors } } },
+  )
+  check(
+    'a gate with only minor findings passes, and its minors are listed in the result and the report',
+    !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) &&
+      r.out.gates.find((g) => g.gate === 'words').pass === true &&
+      r.out.minor.length === 8 &&
+      /wordy line 8/.test(r.prompts.document),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { gates: { 'gate:access': { pass: true, findings: [major('no rate limit')] } } },
+  )
+  check(
+    'a gate that says it passed but lists a major finding fails',
+    r.calls.includes('fix:plan-r1') && r.calls.includes('recheck:access'),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { gates: { 'gate:words': { pass: false, findings: [], summary: 'not sure' } } },
+  )
+  check(
+    'a gate that says it failed with no finding passes, gets no empty recheck, and its summary is kept',
+    !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) && r.out.minor.some((m) => /not sure/.test(m)),
+  )
+}
+{
+  let plan = ''
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    {
+      gates: {
+        'gate:ui': { pass: false, findings: [major('code field cut off'), minor('tight spacing')] },
+        'gate:words': { pass: false, findings: [major('code field cut off'), major('wrong owner', 'src/y.ts:9', 'blocker')] },
+      },
+      // The settings allow a second round, so keep the first round's plan.
+      plan: (prompt) => {
+        plan = plan || prompt
+        return {
+          tasks: [
+            { ...task('one', { files: [] }), fixes: ['F1'] },
+            { ...task('two', { files: ['lib/other.ts'], dependsOn: ['one'] }), fixes: ['F2'] },
+          ],
+        }
+      },
+    },
+  )
+  const one = r.prompts['fix:r1-1'] || ''
+  const two = r.prompts['fix:r1-2'] || ''
+  check(
+    'one planning call turns every blocker and major, once each, into fix tasks, and leaves the minors out',
+    r.calls.filter((c) => c === 'fix:plan-r1').length === 1 &&
+      plan.split('code field cut off').length === 2 &&
+      /wrong owner/.test(plan) &&
+      !/tight spacing/.test(plan),
+  )
+  check(
+    'fix tasks are built by fixers from their prepared reading, own the files their findings cite, and keep their order',
+    r.calls.indexOf('fix:r1-1') < r.calls.indexOf('fix:r1-2') &&
+      /You own these files and folders, and only these: src\/x\.ts/.test(one) &&
+      /only these: lib\/other\.ts, src\/y\.ts/.test(two) &&
+      /seen in src\/y\.ts:9/.test(two) &&
+      /node scripts\/loop\/context\.mjs --task fix-r1-2/.test(two) &&
+      r.models['fix:r1-1'] === 'opus',
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { failGate: 'gate:ui', fix: (l) => (l === 'fix:r1-1' ? null : built(l)) },
+  )
+  check('a fixer that returns nothing is run once more', r.calls.includes('fix:r1-1-retry'))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a', { designRisk: true })] },
+    { gates: { 'preview:a': { pass: false, findings: [major('cramped')] } }, fixer: (l) => (l === 'fix:preview-a' ? null : undefined) },
+  )
+  check('a preview fixer that returns nothing is run once more', r.calls.includes('fix:preview-a-retry'))
+}
+{
+  // recheck:ui said "None of the four copy findings is fixed. The worktree is clean".
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { failGate: 'gate:ui', touched: [] })
+  check(
+    'a finding counts as fixed only when a commit after the gate touched its file',
+    /git log --format= --name-only c1\.\.HEAD/.test(r.prompts['control:touched-r1'] || '') &&
+      !r.calls.includes('recheck:ui') &&
+      r.out.gates.find((g) => g.gate === 'ui').pass === false,
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { failGate: 'gate:ui', ...withSettings({ ci: { provider: 'none' } }) },
+  )
+  check(
+    "with CI off, the loop asks git for the gates' commit before they start, and the fix round checks the cited files against it",
+    r.calls.indexOf('control:head-gates') > -1 &&
+      r.calls.indexOf('control:head-gates') < r.calls.findIndex((c) => c.startsWith('gate:')) &&
+      /0123456789abcdef0123456789abcdef01234567\.\.HEAD/.test(r.prompts['control:touched-r1'] || '') &&
+      r.calls.includes('recheck:ui'),
+  )
+}
+{
+  // recheck:readiness-scale said "The prompt did not include the list of findings to recheck".
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    {
+      gates: {
+        'gate:tests': { pass: true, findings: [], uncovered: ['a: the code expires after 10 minutes'] },
+        'gate:ui': { pass: false, findings: [major('shown twice'), minor('tiny')] },
+      },
+    },
+  )
+  const ui = r.prompts['recheck:ui'] || ''
+  check(
+    'each recheck gets exactly the findings sent for fixing, and untested statements reach the planner and the recheck',
+    /expires after 10 minutes/.test(r.prompts['fix:plan-r1'] || '') &&
+      /expires after 10 minutes/.test(r.prompts['recheck:tests'] || '') &&
+      /shown twice/.test(ui) &&
+      !/tiny/.test(ui),
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { stuckGate: 'gate:ui', touched: [], ...withSettings({ maxFixRounds: 2 }) },
+  )
+  check(
+    'no second fix round when the first fixed nothing',
+    !r.calls.includes('fix:plan-r2') && r.out.fixRounds === 1 && r.logs.some((m) => /No second fix round/.test(m)),
+  )
+}
+{
+  const two = [major('x wrong'), major('y wrong', 'src/y.ts:1')]
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    {
+      gates: { 'gate:ui': { pass: false, findings: two } },
+      touched: ['src/x.ts', 'src/y.ts'],
+      recheck: (l, n) => ({ gate: 'ui', pass: n > 1, summary: 's', findings: n > 1 ? [] : [two[1]] }),
+      ...withSettings({ maxFixRounds: 2 }),
+    },
+  )
+  check(
+    'a second fix round runs when the first fixed something',
+    r.calls.includes('fix:plan-r2') && r.out.fixRounds === 2 && r.out.gates.find((g) => g.gate === 'ui').pass === true,
+  )
+}
+{
+  const fu = [
+    { file: 'e2e/setup.ts', change: 'The e2e build does not start: wrangler refuses the config' },
+    { file: 'app/routes/home.tsx', change: 'The screenshot shows the code field cut off at 390px' },
+  ]
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { build: { a: () => built('a', { followUps: fu }) } })
+  check(
+    'a follow-up that mentions e2e or a screenshot becomes a task, not a gate note',
+    r.calls.includes('build:follow-1') && r.calls.includes('build:follow-2') && !/Builders also asked for/.test(r.prompts['gate:tests']),
+  )
+}
+{
+  const carried = { file: 'tests/login.spec.ts', change: 'The e2e test run fails in CI on the second code', from: 'gate tests', finding: true }
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { start: { ...START, done: ['a'], openFollowUps: [carried] } })
+  check('a finding carried from an earlier run becomes a task even when it mentions a test run', r.calls.includes('build:follow-1'))
+}
+
+{
+  // A gate agent that returned nothing was filtered out of result.gates, so a
+  // run could hand over with a gate that never judged anything missing.
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { silentGate: 'gate:tests' })
+  const tests = (r.out.gates || []).find((g) => g.gate === 'tests')
+  check(
+    'a gate agent that returns nothing counts as a failed gate with that reason, and sends no fixer',
+    Boolean(tests) &&
+      tests.pass === false &&
+      /returned nothing/.test(tests.summary) &&
+      !r.calls.some((c) => c.startsWith('fix:') || c.startsWith('recheck:')) &&
+      /Gate tests fails: .*returned nothing/.test(handback(r)),
+  )
+  check(
+    'a gate that judged nothing saves no gated commit, so the next pass reviews the whole change',
+    /"access":\{"sha"/.test(r.prompts['control:state-verify'] || '') && !/"tests":\{"sha"/.test(r.prompts['control:state-verify'] || ''),
+  )
+}
+
+// --- Four gates ----------------------------------------------------------------------
+{
+  // Seven gates repeated each other: security and readiness-access read the same
+  // files and reported the same fault, and copy and docs both flagged the run's
+  // own report (review, finding 5).
+  const gatesOf = (r) => r.calls.filter((c) => c.startsWith('gate:')).sort()
+  const plain = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] })
+  const data = await runLoop({
+    goal: 'g',
+    stages: VERIFY,
+    tasks: [task('a'), task('b', { ui: false, areas: ['data'], files: ['src/db/queries.ts'] }), task('c', { ui: false, areas: ['api'] })],
+  })
+  check(
+    'the waves flow runs four gates: access, words, ui and tests',
+    JSON.stringify(gatesOf(plain)) === JSON.stringify(['gate:access', 'gate:tests', 'gate:ui', 'gate:words']) &&
+      JSON.stringify(gatesOf(data)) === JSON.stringify(['gate:access', 'gate:tests', 'gate:ui', 'gate:words']),
+  )
+  const access = data.prompts['gate:access'] || ''
+  check(
+    'the access gate does security and access, and the scale and API checks when tasks touch queries or the API',
+    /security-check skill/.test(access) &&
+      /another account or tenant/.test(access) &&
+      /data-at-scale lens/.test(access) &&
+      /indexes/.test(access) &&
+      /\(b, c\)/.test(access) &&
+      /removed or renamed field/.test(access) &&
+      /\[scale\]/.test(access) &&
+      !/data-at-scale lens|removed or renamed field/.test(plain.prompts['gate:access'] || ''),
+  )
+  const words = plain.prompts['gate:words'] || ''
+  check('the words gate checks copy and docs', /vague or inflated wording/.test(words) && /convention this run set/.test(words))
+  check(
+    'access and ui run on the strong model, words and tests on the cheaper one',
+    plain.models['gate:access'] === 'opus' &&
+      plain.models['gate:ui'] === 'opus' &&
+      plain.models['gate:words'] === 'sonnet' &&
+      plain.models['gate:tests'] === 'sonnet',
+  )
+  check(
+    "every gate leaves docs/build-loop/ out, because the Document stage rewrites the run's report",
+    ['gate:access', 'gate:words', 'gate:ui', 'gate:tests'].every((l) => /':\(exclude\)docs\/build-loop'/.test(plain.prompts[l] || '')),
+  )
+  const owner = await runLoop({ goal: 'g', flow: 'owner', stages: VERIFY, tasks: [task('a')] })
+  check(
+    'the owner flow runs the same four gates',
+    JSON.stringify(gatesOf(owner)) === JSON.stringify(['gate:access', 'gate:tests', 'gate:ui', 'gate:words']),
+  )
+  const old = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')], gates: ['security', 'copy', 'docs', 'readiness'] })
+  check('old gate names in args.gates run the gate that took them over', JSON.stringify(gatesOf(old)) === JSON.stringify(['gate:access', 'gate:words']))
+}
+{
+  // Gates in passes two to four read 49.0M of the 63.5M recorded for gates,
+  // re-reading the whole feature each time (review, finding 5).
+  const earlier = {
+    access: { sha: 'abc1234', pass: false, findings: ['[major] src/x.ts:4: no rate limit on the code form'] },
+    copy: { sha: 'abc1234', pass: true, findings: ['[minor] app/copy.tsx:3: wordy'] },
+  }
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { start: { ...START, gates: earlier } })
+  const access = r.prompts['gate:access'] || ''
+  const words = r.prompts['gate:words'] || ''
+  const saved = r.prompts['control:state-verify'] || ''
+  check(
+    'on a later pass each gate gets its own earlier findings and only the diff since the last gated commit',
+    /git diff abc1234\.\.\.HEAD/.test(access) &&
+      /no rate limit on the code form/.test(access) &&
+      /git diff abc1234\.\.\.HEAD/.test(words) &&
+      /wordy/.test(words) &&
+      !/no rate limit/.test(words) &&
+      !/abc1234/.test(r.prompts['gate:ui'] || '') &&
+      /merge-base --is-ancestor abc1234 HEAD/.test(access) &&
+      !/wider than the diff/.test(access),
+  )
+  check(
+    'the gated commit and each gate verdict are saved for the next pass',
+    /"gates":\{/.test(saved) && /"access":\{"sha":"c1"/.test(saved),
+  )
+}
+
+// --- What every prompt carries -------------------------------------------------------
+{
+  // The newest lessons went in the shared prompt and in the prepared reading,
+  // so a builder read them twice (review, finding 4).
+  const lesson = '- 2026-12-01: every finding needs a fix task'
+  const spec = () => ({ specPath: 's', decisions: [], tasks: [task('a', { readiness: 'x'.repeat(50) })] })
+  const r = await runLoop(
+    { goal: 'g', stages: ['spec', 'build', 'verify'] },
+    { spec, start: { ...START, lessons: [lesson], config: { ...SETTINGS, useAgentTypes: true } } },
+  )
+  const withLesson = Object.entries(r.prompts).filter(([, p]) => p.includes(lesson)).map(([l]) => l)
+  check(
+    'lessons are sent once: in the prepared reading, and to the spec, which has none',
+    JSON.stringify(withLesson) === JSON.stringify(['spec']) &&
+      /context\.mjs --task a /.test(r.prompts['build:a']) &&
+      !/--no-lessons/.test(r.prompts['build:a']),
+  )
+}
+{
+  // The agent files carry the standing rules; the shared prompt repeated them.
+  const on = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, withSettings({ useAgentTypes: true }))
+  const off = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] })
+  const repeated = /\.loop\/stop|Never stash|Touch only the files your task owns/
+  check(
+    'with agent types on, the shared prompt leaves out the rules the agent files carry; with them off it keeps them',
+    !repeated.test(on.prompts['gate:tests']) &&
+      !repeated.test(on.prompts['build:a']) &&
+      /git diff origin\/develop\.\.\.HEAD/.test(on.prompts['gate:tests']) &&
+      repeated.test(off.prompts['gate:tests']) &&
+      repeated.test(off.prompts['build:a']),
+  )
+}
+
+// --- Decisions before building -------------------------------------------------------
+{
+  // Minerva's first slice logged the spec's questions and built on; the owner
+  // answered them in three batches across four passes (review, intervention 6).
+  const question = 'The sign-in frame shows 13px text and the rules say 14px. I recommend 14px.'
+  const spec = () => ({
+    specPath: 's',
+    decisions: [],
+    forOwner: [question],
+    tasks: [task('a', { readiness: 'x'.repeat(50), research: [{ kind: 'convention', question: 'q' }] })],
+  })
+  const r = await runLoop({ goal: 'g' }, { spec })
+  check(
+    "the spec's open decisions stop the run after research, before anything builds",
+    r.calls.includes('research:a') &&
+      !r.calls.some((c) => /^(build|own|gate|fix|approve|document|retro)/.test(c)) &&
+      r.out.decisions.some((d) => d.includes(question)) &&
+      r.out.waitingOnOwner === true &&
+      r.logs.some((m) => /Stopped after research: 1 decision for Sam/.test(m)) &&
+      r.calls.includes('control:finish'),
+  )
+}
+{
+  const answer = 'Sign-in text is 14px (Sam, 16 Dec)'
+  const spec = (prompt) => ({
+    specPath: 's',
+    decisions: [],
+    forOwner: prompt.includes(answer) ? [] : ['13px or 14px?'],
+    tasks: [task('a', { readiness: 'x'.repeat(50) })],
+  })
+  const r = await runLoop({ goal: 'g', decisions: [answer], stages: ['spec', 'build'] }, { spec })
+  check(
+    'decisions answered in args.decisions reach the spec and the builders, and the run builds',
+    r.calls.includes('build:a') && r.prompts['build:a'].includes(answer) && !r.out.waitingOnOwner,
+  )
+}
+
+// --- Runner output -------------------------------------------------------------------
+{
+  // Runners append "[exited with code 0]" after the JSON. Parsing from the first
+  // "{" to the end turned a passing CI result into "isn't JSON" (Minerva, first slice).
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { trailing: '\n[exited with code 0]\n' })
+  check(
+    "a runner's text after the JSON is ignored",
+    !r.error && r.out.ci && r.out.ci.state === 'pass' && /Mode: merge/.test(r.prompts.approve || ''),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { garbleOnce: 'control:risk' })
+  check(
+    'a runner whose answer is not JSON is run once more',
+    r.calls.filter((c) => c === 'control:risk').length === 2 && /Mode: merge/.test(r.prompts.approve || ''),
+  )
+}
+{
+  const brief = 'Café prices in ¥ and 🎉, "quoted" and \\ a backslash'
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a'), task('b', { dependsOn: ['a'] })] },
+    { build: { a: () => built('a', { followUps: [{ file: 'lib/other.ts', change: brief }] }) } },
+  )
+  const p = r.prompts['control:state-1'] || ''
+  const json = p.slice(p.indexOf('The JSON:\n') + 'The JSON:\n'.length)
+  const hex = createHash('sha256').update(json, 'utf8').digest('hex')
+  const command = p.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs state')) || ''
+  check(
+    "a payload's sha256 goes in the prompt and on the command line",
+    json.includes('Café') && command.endsWith(` --sha256 ${hex}`) && p.split(hex).length === 3,
+  )
+}
+
+// --- Quoting -------------------------------------------------------------------------
+{
+  // Task ids, sections, file names and research paths come from agents and went
+  // into another agent's shell command bare (review, finding 8).
+  const id = "a b'c;d"
+  const file = "src/my file's;x.ts"
+  const r = await runLoop(
+    {
+      goal: 'g',
+      stages: ['research', 'build'],
+      tasks: [task(id, { files: [file], sections: ["docs/x.md#It's; here"], research: [{ kind: 'convention', question: 'q' }] })],
+    },
+    withSettings({ builderChecks: ['lint {files}'] }),
+  )
+  const p = r.prompts[`build:${id}`] || ''
+  const command = (p.match(/`(node scripts\/loop\/context\.mjs [^`]*)`/) || [])[1] || ''
+  const lint = (p.match(/`(lint [^`]*)`/) || [])[1] || ''
+  const argv = (line) =>
+    spawnSync('sh', ['-c', `printf '%s\\n' ${line.split(' ').slice(1).join(' ')}`], { encoding: 'utf8' }).stdout.split('\n').slice(0, -1)
+  const args = argv(command)
+  const at = (flag) => args[args.indexOf(flag) + 1]
+  check(
+    'agent-made ids, sections, files and research paths reach a shell command as one argument each, with no backslash',
+    at('--task') === id &&
+      at('--files') === file &&
+      at('--sections') === "docs/x.md#It's; here" &&
+      at('--research') === `docs/build-loop/research/x/${id}.md` &&
+      JSON.stringify(argv(lint)) === JSON.stringify([file]) &&
+      !command.includes('\\'),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', slug: 'x; git push', stages: ['build'], tasks: [task('a')] })
+  check('a slug that is not plain stops the run before any agent', Boolean(r.error) && r.calls.length === 0)
+}
+
+// --- Retro proposals -------------------------------------------------------------------
+{
+  // Five retros returned 37 proposals as sentences in the result, and none
+  // became a check (review, finding 9). They are typed now, and saved.
+  const typed = {
+    kind: 'dry-run-case',
+    target: '.claude/workflows/dry-run.mjs',
+    problem: 'A gate failed on minor findings alone.',
+    evidence: 'recheck:copy "None of the three findings is fixed."',
+    check: 'A gate with only minors passes and sends no recheck.',
+    repeats: 'p1',
+  }
+  const r = await runLoop(
+    { goal: 'g', runId: 'wf_1', stages: ['build', 'retro'], tasks: [task('a')] },
+    {
+      start: {
+        ...START,
+        openProposals: [{ id: 'p1', kind: 'setting', target: 'loop.config.json', problem: 'Copy findings had no fix task.' }],
+        warnings: ['Proposal p1, p4 repeats across 2 runs: "Copy findings had no fix task."'],
+      },
+      retro: () => ({ lessons: ['l'], proposals: [typed] }),
+    },
+  )
+  const save = r.prompts['control:save-proposals'] || ''
+  const command = save.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs save')) || ''
+  const items = r.schemas.retro?.properties?.proposals?.items || {}
+  check(
+    "the retro returns each proposal typed: a kind of check, the file, the problem, the evidence and the check",
+    JSON.stringify(items.properties?.kind?.enum) === JSON.stringify(['dry-run-case', 'script-check', 'guard-rule', 'setting', 'prompt']) &&
+      ['kind', 'target', 'problem', 'evidence', 'check'].every((f) => (items.required || []).includes(f)),
+  )
+  check(
+    'the proposals are appended to proposals.json through run.mjs save, with the run id',
+    /^node scripts\/loop\/run\.mjs save --slug change --run wf_1 --proposals --json-file \.loop\/proposals\.json --commit --sha256 [0-9a-f]{64}$/.test(command) &&
+      save.includes(JSON.stringify({ proposals: [typed] })) &&
+      r.calls.indexOf('control:save-proposals') > r.calls.indexOf('retro') &&
+      JSON.stringify(r.out.retro.saved) === JSON.stringify(['p1']),
+  )
+  check(
+    'the preflight logs a warning for a proposal whose problem came back, and the result keeps it',
+    r.logs.some((m) => /^Warning: Proposal p1, p4 repeats across 2 runs/.test(m)) && r.out.warnings.length === 1,
+  )
+  check('the retro sees the open proposals, to mark a repeat by id', /p1 \(setting, loop\.config\.json\): Copy findings had no fix task\./.test(r.prompts.retro || ''))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build', 'retro'], tasks: [task('a')] }, { retro: () => ({ lessons: ['l'], proposals: [] }) })
+  check('a retro with no proposals saves nothing', !r.calls.includes('control:save-proposals'))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'retro'], tasks: [task('a')] },
+    {
+      retro: () => {
+        throw new Error('subagent completed without calling StructuredOutput')
+      },
+    },
+  )
+  check('a retro that fails leaves the run its result', Boolean(r.out) && r.out.retro === null && r.logs.some((m) => /retro failed/.test(m)))
 }
 
 if (failures.length) {
