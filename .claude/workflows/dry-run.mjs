@@ -118,6 +118,7 @@ function stubs(behaviour = {}) {
       return { tasks: [built(id)], checks: 'checks pass' }
     }
     if (l.startsWith('review:')) return { gate: 'review', pass: !behaviour.reviewFinds, summary: 's', findings: behaviour.reviewFinds ? [finding] : [] }
+    if (l === 'spec' && behaviour.spec) return behaviour.spec(prompt)
     if (l === 'load-tasks') return { tasks: behaviour.savedTasks ?? [] }
     if (l.startsWith('build:')) {
       const id = l.slice(6).replace(/-retry$/, '')
@@ -874,6 +875,43 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
       /don't write that file yourself/.test(r.prompts.document) &&
       r.calls.indexOf('control:save-report') > r.calls.indexOf('document') &&
       ciAfter > -1,
+  )
+}
+
+// --- Decisions before building -------------------------------------------------------
+{
+  // Minerva's first slice logged the spec's questions and built on; the owner
+  // answered them in three batches across four passes (review, intervention 6).
+  const question = 'The sign-in frame shows 13px text and the rules say 14px. I recommend 14px.'
+  const spec = () => ({
+    specPath: 's',
+    decisions: [],
+    forOwner: [question],
+    tasks: [task('a', { readiness: 'x'.repeat(50), research: [{ kind: 'convention', question: 'q' }] })],
+  })
+  const r = await runLoop({ goal: 'g' }, { spec })
+  check(
+    "the spec's open decisions stop the run after research, before anything builds",
+    r.calls.includes('research:a-1') &&
+      !r.calls.some((c) => /^(build|own|gate|fix|approve|document|retro)/.test(c)) &&
+      r.out.decisions.some((d) => d.includes(question)) &&
+      r.out.waitingOnOwner === true &&
+      r.logs.some((m) => /Stopped after research: 1 decision for Sam/.test(m)) &&
+      r.calls.includes('control:finish'),
+  )
+}
+{
+  const answer = 'Sign-in text is 14px (Sam, 16 Dec)'
+  const spec = (prompt) => ({
+    specPath: 's',
+    decisions: [],
+    forOwner: prompt.includes(answer) ? [] : ['13px or 14px?'],
+    tasks: [task('a', { readiness: 'x'.repeat(50) })],
+  })
+  const r = await runLoop({ goal: 'g', decisions: [answer], stages: ['spec', 'build'] }, { spec })
+  check(
+    'decisions answered in args.decisions reach the spec and the builders, and the run builds',
+    r.calls.includes('build:a') && r.prompts['build:a'].includes(answer) && !r.out.waitingOnOwner,
   )
 }
 

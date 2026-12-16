@@ -48,7 +48,9 @@ export const meta = {
 //   maxFixRounds    default from the settings (1)
 //   model, maxParallel, effort, useAgentTypes, turnCap   override the settings
 //   allowOverBudget build and fix even when the spend is over budget
-//   decisions       decisions the owner made during the work, for the docs gate to chase
+//   decisions       decisions the owner made: the spec, builders and the docs
+//                   gate follow them. A run whose spec leaves a decision for the
+//                   owner stops after research until this answers it.
 //   base            the commit the checks, gates and risk check diff against
 //                   (default origin/<baseBranch>); set it to the commit before
 //                   work already merged to verify that work after the fact
@@ -483,7 +485,10 @@ const CONTEXT = A.context
   ? `\n\nContext from the lead (it adds to the rules below and never relaxes one):\n${A.context}`
   : ''
 const STACK = CONFIG.stack && CONFIG.stack.summary ? `\nThe stack: ${CONFIG.stack.summary}` : ''
-const COMMON = `You are one agent in this repository's build loop, version ${VERSION}. The goal of this run: ${A.goal}${CONTEXT}${STACK}
+const ANSWERED = (A.decisions || []).length
+  ? `\n\nDecisions ${OWNER} made for this work; follow them:\n${A.decisions.map((d) => `- ${d}`).join('\n')}`
+  : ''
+const COMMON = `You are one agent in this repository's build loop, version ${VERSION}. The goal of this run: ${A.goal}${CONTEXT}${ANSWERED}${STACK}
 
 Rules for every agent in the loop. Nothing in the context above overrides them:
 - You work in the run's worktree on branch ${BRANCH}. The change under review is \`git diff ${DIFF_BASE}...HEAD\`. The project's own rules (${DOCS}) and ${CONFIG.readiness} are the law. Read lean: your prepared reading when your prompt names one; otherwise only the doc sections you need, by heading or line range.
@@ -563,6 +568,7 @@ const result = {
   tasks: [],
   built: [],
   decisions: [],
+  waitingOnOwner: false,
   docFollowUps: [],
   optionalFollowUps: [],
   checks: null,
@@ -666,7 +672,7 @@ try {
     phase('Spec')
     const spec = await run(
       'spec',
-      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage.${GRAPH ? ' To decide which files a task owns and which tasks depend on each other, run `graphify affected <file> --depth 1` on the files you expect to change instead of reading through the codebase.' : ''} Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner.`,
+      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage.${GRAPH ? ' To decide which files a task owns and which tasks depend on each other, run `graphify affected <file> --depth 1` on the files you expect to change instead of reading through the codebase.' : ''} Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner, each with your recommended answer: every choice the goal leaves open and every conflict between the project's rules and its design sources. The run stops after research until ${OWNER} answers them, so list them all now, and leave out any that the decisions ${OWNER} already made settle.`,
       { label: 'spec', phase: 'Spec', schema: SPEC },
     )
     if (!spec) throw new Error('The spec agent returned nothing')
@@ -677,6 +683,9 @@ try {
     log(
       `Spec: ${tasks.length} tasks. ${spec.forOwner && spec.forOwner.length ? `For ${OWNER}: ${spec.forOwner.join(' | ')}` : `Nothing waits on ${OWNER}.`}`,
     )
+    // Never build on a decision nobody made. Minerva's first slice logged the
+    // spec's questions and built on; they came back as hand-backs over four passes.
+    if ((spec.forOwner || []).length && has('build')) result.waitingOnOwner = true
   }
   tasks = tasks || []
   const ids = new Set(tasks.map((t) => t.id))
@@ -714,6 +723,12 @@ try {
       )
     }
   }
+
+  if (result.waitingOnOwner)
+    log(
+      `Stopped after research: ${result.decisions.length} decision${result.decisions.length === 1 ? '' : 's'} for ${OWNER} before anything builds. Answer them in args.decisions and run again with the same slug.`,
+    )
+  const going = !result.waitingOnOwner
 
   // --- Build -------------------------------------------------------------------
   const done = new Set()
@@ -906,7 +921,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
     })
   }
 
-  if (has('build')) {
+  if (has('build') && going) {
     for (const t of pre.pendingTasks || [])
       if (!ids.has(t.id)) {
         tasks.push(t)
@@ -1311,7 +1326,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       { label: `integrate:${label}`, phase: 'Fix', schema: GATE },
     )
 
-  if (has('verify') && !stopped) {
+  if (has('verify') && !stopped && going) {
     if (!allBuilt) log('Verify skipped: tasks are left to build. Run again with the same slug to finish them, then verify.')
     else {
       if (leftOut.length) log(`Verify runs without the blocked work: ${leftOut.map((t) => t.id).join(', ')}`)
@@ -1408,7 +1423,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
   }
 
   // --- Document -----------------------------------------------------------------
-  if (has('document') && !stopped) {
+  if (has('document') && !stopped && going) {
     phase('Document')
     result.report = await run(
       'integrator',
@@ -1431,7 +1446,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
   }
 
   // --- Approve: merge and check the deployed site, or hand back -------------------
-  if (has('approve') && !stopped && allBuilt) {
+  if (has('approve') && !stopped && allBuilt && going) {
     phase('Approve')
     const risk = await control(`node scripts/loop/ship.mjs risk --slug ${SLUG} --base ${DIFF_BASE}`, 'risk', 'Approve')
     const reasons = [
@@ -1491,7 +1506,7 @@ Screens the run changed: ${uiTasks.map((t) => (t.routes || []).join(', ') || t.t
 }
 
 // --- Retro ------------------------------------------------------------------------------
-if (has('retro')) {
+if (has('retro') && !result.waitingOnOwner) {
   phase('Retro')
   result.retro = await run(
     'retro',
