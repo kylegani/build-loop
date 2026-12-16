@@ -52,7 +52,11 @@ const project = () => {
 const append = (file, text) => writeFileSync(file, `${readFileSync(file, 'utf8')}${text}`)
 const read = (file) => readFileSync(file, 'utf8')
 
-describe('install.mjs --sync', () => {
+// install.mjs lives only at the root of the build loop's own repo; an
+// installed copy has none, so these tests are skipped there.
+const NO_INSTALLER = existsSync(join(SOURCE, 'install.mjs')) ? false : 'install.mjs lives only in the build loop repo'
+
+describe('install.mjs --sync', { skip: NO_INSTALLER }, () => {
   it("copies a project's changed loop files back into the source's working tree, and commits nothing", () => {
     const src = source()
     const target = project()
@@ -114,7 +118,7 @@ describe('install.mjs --sync', () => {
 
 // The maintainer's guide works in this repo only, so it is never installed,
 // and every loop file and script it tells the maintainer to use exists.
-describe('the loop-maintain skill', () => {
+describe('the loop-maintain skill', { skip: NO_INSTALLER }, () => {
   const skill = join(SOURCE, '.claude/skills/loop-maintain/SKILL.md')
 
   it('names itself and says when to use it', () => {
