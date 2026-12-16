@@ -584,6 +584,13 @@ describe('the security skills', () => {
     ])
       assert.match(text, pattern)
   })
+
+  it('has the spec write abuse cases as tested acceptance statements for every task on a risk path', () => {
+    const text = readFileSync(join(ROOT, '.claude/skills/change-spec/SKILL.md'), 'utf8')
+    assert.match(text, /abuse:/)
+    assert.match(text, /riskPaths/)
+    assert.match(text, /\[unit\][^\n]*\[e2e\]|\[e2e\][^\n]*\[unit\]/)
+  })
 })
 
 describe('the graph nudge', () => {
