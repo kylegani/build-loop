@@ -15,7 +15,10 @@
 //   start     --slug s --run r [--planned '{"builder":5,"gate":6}']
 //             take the run lock (refused while another run's heartbeat is
 //             fresh), clear a stop, read the settings, what earlier runs of
-//             this slug finished, the newest lessons, and estimate the cost
+//             this slug finished, the newest lessons not marked done, and
+//             estimate the cost. Returns the open retro proposals, and a
+//             warning for each problem a proposal names that came back in
+//             another run
 //   heartbeat --run r                      keep the lock fresh
 //   state     --slug s --json '{...}'      record task results (merged) and commit
 //             --json-file .loop/x.json     state.json alone, so the worktree is clean for
@@ -27,6 +30,12 @@
 //   save      --slug s --name report.md    write stdin to a file in the run folder; or
 //             --json-file .loop/x.json     take {"text"} from a file in .loop/; --commit
 //             [--sha256 <hex>] [--commit]  commits it; --sha256 as for state
+//   save      --slug s --run r --proposals append the retro's typed proposals, {"proposals":
+//             --json-file .loop/x.json     [...]}, to docs/build-loop/proposals.json with
+//             [--sha256 <hex>] [--commit]  ids, the run and the date (lib/proposals.mjs);
+//                                          refuses any that isn't typed
+//   proposals --close p1,p2 --by <ref>     close proposals a check now covers, and mark
+//             [--commit]                   the lessons they name done
 //   usage                                  what the running run has read so far
 //   stop      [--reason "..."]             ask every agent to wind down
 //   finish    --slug s --run r [--flow f] [--dir d]
@@ -41,6 +50,7 @@ import {
   HEAVY_LOCK,
   LESSONS_FILE,
   LOOP_DIR,
+  LOOP_DOCS,
   MAIN_ROOT,
   ROOT,
   RUNS_DIR,
@@ -52,6 +62,15 @@ import {
   loopConfig,
 } from './lib/loop-config.mjs'
 import { DEFAULT_PORTS, pickPort, recordedPort, screensWithPort, withPort } from './lib/port.mjs'
+import {
+  appended,
+  markLessonsDone,
+  openProposals,
+  problemsWith,
+  readProposals,
+  repeatWarnings,
+  writeProposals,
+} from './lib/proposals.mjs'
 
 const [command, ...rest] = process.argv.slice(2)
 const opt = (name) => {
@@ -87,11 +106,13 @@ const readJson = (path, fallback) =>
 mkdirSync(LOOP_DIR, { recursive: true })
 
 const statePath = (slug) => join(RUNS_DIR, slug, 'state.json')
+const PROPOSALS_FILE = join(LOOP_DOCS, 'proposals.json')
+// A lesson marked "- [done]" has a check now, so agents no longer read it.
 const lessons = () =>
   existsSync(LESSONS_FILE)
     ? readFileSync(LESSONS_FILE, 'utf8')
         .split('\n')
-        .filter((l) => l.startsWith('- '))
+        .filter((l) => l.startsWith('- ') && !l.startsWith('- [done]'))
         .slice(-20)
     : []
 
@@ -133,10 +154,9 @@ const git = (args, cwd = ROOT) =>
  * Commits one file of the run folder alone, whatever else is changed or
  * staged. Returns { committed } or { reason } when git refused.
  */
-function commitRunFile(path, slug, name) {
+function commitRunFile(path, slug, name, plain = `Save the ${slug} run's ${name}`) {
   const { commitStyle, commitTrailer } = loopConfig()
-  const subject =
-    commitStyle === 'conventional' ? `chore(loop): save the ${slug} run's ${name}` : `Save the ${slug} run's ${name}`
+  const subject = commitStyle === 'conventional' ? `chore(loop): ${plain[0].toLowerCase()}${plain.slice(1)}` : plain
   const message = `${subject}${commitTrailer ? `\n\n${commitTrailer}` : ''}`
   const step = (args) => spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' })
   const added = step(['add', '--', path])
@@ -290,6 +310,7 @@ if (command === 'start') {
     .map(([id]) => id)
   const cost = estimate(opt('planned') ? JSON.parse(opt('planned')) : {})
   const { configured, ...settings } = config
+  const proposals = readProposals(PROPOSALS_FILE)
   // The worktree's port, filled into the settings the workflow reads, so its
   // prompts name the address this run serves on.
   const port = recordedPort(ROOT)
@@ -316,6 +337,8 @@ if (command === 'start') {
       .map(([id]) => id),
     graph: config.graph !== false && hasGraph(ROOT),
     lessons: lessons(),
+    openProposals: openProposals(proposals),
+    warnings: repeatWarnings(proposals),
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
   })
 }
@@ -358,6 +381,63 @@ if (command === 'state') {
   if (commit.reason)
     out({ ok: false, path: relative(ROOT, path), reason: `state.json was written but not committed: ${commit.reason}` })
   out({ ok: true, path: relative(ROOT, path), committed: commit.committed, stopped: existsSync(STOP_FILE) })
+}
+
+if (command === 'save' && rest.includes('--proposals')) {
+  // The retro's typed proposals, appended to docs/build-loop/proposals.json for
+  // the loop's maintainer. The workflow sends them through a .loop/ file like
+  // the state.
+  const slug = opt('slug')
+  const run = opt('run')
+  if (!slug || !/^[\w.-]+$/.test(slug) || !run)
+    out({ ok: false, reason: 'Pass --slug (letters, digits, dots, dashes or underscores) and --run.' })
+  let proposals
+  try {
+    proposals = JSON.parse(readLoopFile(opt('json-file') ?? '')).proposals
+  } catch (error) {
+    out({ ok: false, reason: `The payload isn't JSON with a "proposals" list: ${String(error.message).slice(0, 200)}` })
+  }
+  const wrong = problemsWith(proposals)
+  if (wrong.length) out({ ok: false, reason: `Nothing was saved: ${wrong.join('; ')}.` })
+  const { list, added } = appended(readProposals(PROPOSALS_FILE), proposals, { run, slug, date: new Date().toISOString() })
+  writeProposals(PROPOSALS_FILE, list)
+  let committed = false
+  if (rest.includes('--commit')) {
+    const commit = commitRunFile(PROPOSALS_FILE, slug, 'proposals')
+    if (commit.reason) out({ ok: false, path: relative(ROOT, PROPOSALS_FILE), reason: `proposals.json was written but not committed: ${commit.reason}` })
+    committed = commit.committed
+  }
+  out({ ok: true, path: relative(ROOT, PROPOSALS_FILE), ids: added.map((p) => p.id), committed })
+}
+
+if (command === 'proposals') {
+  // Closes proposals a check now covers (the loop-maintain skill's pull
+  // request, once merged and installed), and marks the lessons they name done.
+  const ids = (opt('close') ?? '').split(',').map((id) => id.trim()).filter(Boolean)
+  const by = opt('by')
+  if (!ids.length || !by) out({ ok: false, reason: 'Pass --close with proposal ids (p1,p2) and --by with what closed them.' })
+  const list = readProposals(PROPOSALS_FILE)
+  const unknown = ids.filter((id) => !list.some((p) => p.id === id))
+  if (unknown.length) out({ ok: false, reason: `${relative(ROOT, PROPOSALS_FILE)} holds no ${unknown.join(', ')}.` })
+  const date = new Date().toISOString()
+  const closing = list.filter((p) => ids.includes(p.id))
+  writeProposals(
+    PROPOSALS_FILE,
+    list.map((p) => (ids.includes(p.id) ? { ...p, status: 'closed', closedBy: by, closed: date } : p)),
+  )
+  let marked = 0
+  const named = closing.map((p) => p.lesson).filter(Boolean)
+  if (named.length && existsSync(LESSONS_FILE)) {
+    const done = markLessonsDone(readFileSync(LESSONS_FILE, 'utf8'), named)
+    writeFileSync(LESSONS_FILE, done.text)
+    marked = done.marked
+  }
+  if (rest.includes('--commit'))
+    for (const [path, name] of [[PROPOSALS_FILE, 'proposals'], ...(marked ? [[LESSONS_FILE, 'lessons']] : [])]) {
+      const commit = commitRunFile(path, null, name, `Close proposals ${ids.join(', ')} (${name})`)
+      if (commit.reason) out({ ok: false, reason: `${name} was written but not committed: ${commit.reason}` })
+    }
+  out({ ok: true, closed: ids, lessonsMarked: marked })
 }
 
 if (command === 'save') {
