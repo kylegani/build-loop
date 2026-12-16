@@ -59,8 +59,8 @@ Each role runs on the model its work needs (`models` in the settings):
 | Model | Roles |
 | --- | --- |
 | Haiku | the runner, which only relays a script's output |
-| Sonnet | integrators, the retro, builders of tasks with no screen, access, API or risky path, research from official or vendor docs, the tests and words gates |
-| Opus | owners, the spec, the fresh reviewer and audit reviewers, the UI and access gates (access at high effort), design previews and design research, fixers, the approver, and any builder whose task has a screen, a design risk, auth, the API or a risky path |
+| Sonnet | integrators, the retro, builders of tasks with no screen, access, API or risky path, builders of follow-up tasks that edit one or two files off the risk paths (even in ui or auth), research from official or vendor docs, the tests and words gates |
+| Opus | owners, the spec, the fresh reviewer and audit reviewers, the UI and access gates (access at high effort), design previews and design research, fixers, the approver, and any other builder whose task has a screen, a design risk, auth, the API or a risky path |
 
 A builder that returns nothing or stops part way is retried on the strong model. `cost.md` records each agent's model, so the retro can compare first-pass gate failures by model. `args.model` forces one model for every agent.
 

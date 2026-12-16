@@ -682,6 +682,30 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
   )
 }
 {
+  // 34 of 46 builders ran on Opus, including one-edit follow-up builders,
+  // because areas and risk paths mark nearly everything (review, finding 13).
+  const small = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { areas: ['ui', 'auth'] })] },
+    { build: { a: () => built('a', { followUps: [{ file: 'src/a/x.tsx', change: 'rename' }, { file: 'src/a/y.tsx', change: 'retype' }] }) } },
+  )
+  const wide = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { areas: ['ui', 'auth'] })] },
+    { build: { a: () => built('a', { followUps: ['x', 'y', 'z'].map((n) => ({ file: `src/a/${n}.tsx`, change: 'rename' })) }) } },
+  )
+  const risky = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { files: ['src/billing'], ui: false, areas: ['data'] })] },
+    { build: { a: () => built('a', { followUps: [{ file: 'src/billing/x.ts', change: 'rename' }] }) } },
+  )
+  check(
+    'a follow-up that edits one or two files off the risk paths builds on Sonnet, even in ui or auth',
+    small.models['build:follow-1'] === 'sonnet' && small.models['build:a'] === 'opus',
+  )
+  check(
+    'a follow-up that edits three files, or one on a risk path, keeps the strong model',
+    wide.models['build:follow-1'] === 'opus' && risky.models['build:follow-1'] === 'opus',
+  )
+}
+{
   let tries = 0
   const r = await runLoop(
     { goal: 'g', stages: ['build'], tasks: [task('a', { ui: false, areas: ['data'] })] },

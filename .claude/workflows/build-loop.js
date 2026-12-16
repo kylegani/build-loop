@@ -559,12 +559,22 @@ const capFor = (role, label) => (label && SOFT_CAPS[label]) || SOFT_CAPS[role]
 // risky path; design research; the UI and security gates and design previews.
 // args.model forces one model for every agent.
 const RISK_PATTERNS = Object.values(CONFIG.riskPaths || {}).flat().map((p) => new RegExp(p, 'i'))
-const marksOf = (t) => [
-  ...(t.ui ? ['ui'] : []),
-  ...(t.designRisk ? ['designRisk'] : []),
-  ...(t.areas || []),
-  ...((t.files || []).some((f) => RISK_PATTERNS.some((p) => p.test(f))) ? ['risk'] : []),
-]
+// A follow-up task that edits one or two files is a small change to work
+// already built: it builds on the cheaper model even in ui or auth, unless it
+// is on a risk path or a new screen. 34 of 46 builders ran on Opus in
+// Minerva's first feature, one-edit follow-ups among them. Retries still move
+// to the strong model.
+const onRiskPath = (t) => (t.files || []).some((f) => RISK_PATTERNS.some((p) => p.test(f)))
+const smallFollowUp = (t) => (t.followUp || String(t.id).startsWith('follow-')) && (t.files || []).length <= 2 && !t.designRisk
+const marksOf = (t) =>
+  smallFollowUp(t)
+    ? [...(onRiskPath(t) ? ['risk'] : [])]
+    : [
+        ...(t.ui ? ['ui'] : []),
+        ...(t.designRisk ? ['designRisk'] : []),
+        ...(t.areas || []),
+        ...(onRiskPath(t) ? ['risk'] : []),
+      ]
 const modelFor = (role, marks = []) => {
   if (MODEL) return MODEL
   const strong = CONFIG.strongModel && (CONFIG.strongWhen[role] || []).some((m) => marks.includes(m))
