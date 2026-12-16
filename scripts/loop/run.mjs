@@ -7,7 +7,11 @@
 //                                          <branchPrefix><slug> off origin/<baseBranch>,
 //                                          and build its code graph when graphify is
 //                                          installed; the lead enters it before starting
-//                                          the workflow
+//                                          the workflow. Picks a free port for the
+//                                          worktree (worktree.ports in the settings),
+//                                          writes it to <worktree>/.loop/port and prints
+//                                          it as port; the settings use it as {port}
+//                                          (scripts/loop/lib/port.mjs)
 //   start     --slug s --run r [--planned '{"builder":5,"gate":6}']
 //             take the run lock (refused while another run's heartbeat is
 //             fresh), clear a stop, read the settings, what earlier runs of
@@ -47,6 +51,7 @@ import {
   isHeavy,
   loopConfig,
 } from './lib/loop-config.mjs'
+import { DEFAULT_PORTS, pickPort, recordedPort, screensWithPort, withPort } from './lib/port.mjs'
 
 const [command, ...rest] = process.argv.slice(2)
 const opt = (name) => {
@@ -207,6 +212,9 @@ if (command === 'worktree') {
       })
     }
   }
+  // Each worktree serves on its own port, so a preview never shoots another
+  // checkout's server. A worktree made again keeps the port it had.
+  const port = await pickPort({ root: path, slug, range: config.worktree?.ports ?? DEFAULT_PORTS })
   // The code graph builders read in their prepared reading (context.mjs). A
   // run without it still works, so a missing graphify or a failed build is
   // reported and never stops the run.
@@ -224,6 +232,8 @@ if (command === 'worktree') {
     path,
     branch,
     graph,
+    port,
+    ...(port ? {} : { note: `Every port in worktree.ports (${(config.worktree?.ports ?? DEFAULT_PORTS).join('-')}) is taken, so this worktree has none.` }),
     next: 'Enter it (EnterWorktree with this path), then run the workflow by scriptPath from there.',
   })
 }
@@ -231,7 +241,7 @@ if (command === 'worktree') {
 if (command === 'start') {
   // The loop's own scripts must parse: a broken edit stops a run here, not at
   // teardown.
-  for (const file of ['run.mjs', 'guard.mjs', 'graph-nudge.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs']) {
+  for (const file of ['run.mjs', 'guard.mjs', 'graph-nudge.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs', 'lib/port.mjs']) {
     try {
       execFileSync('node', ['--check', join(ROOT, 'scripts/loop', file)], { stdio: 'pipe' })
     } catch (error) {
@@ -280,8 +290,16 @@ if (command === 'start') {
     .map(([id]) => id)
   const cost = estimate(opt('planned') ? JSON.parse(opt('planned')) : {})
   const { configured, ...settings } = config
+  // The worktree's port, filled into the settings the workflow reads, so its
+  // prompts name the address this run serves on.
+  const port = recordedPort(ROOT)
+  if (port) {
+    settings.screens = screensWithPort(settings.screens, port)
+    settings.checks = (settings.checks ?? []).map((c) => ({ ...c, command: withPort(c.command, port) }))
+  }
   out({
     ok: true,
+    port,
     config: settings,
     done,
     openFollowUps: state.followUps ?? [],

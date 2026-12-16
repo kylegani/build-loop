@@ -12,23 +12,34 @@
 //   node scripts/loop/shoot.mjs --scroll-to "Billing address" --routes "/settings as admin"
 //
 // Roles are the keys of screens.roles; each maps to a Playwright storage
-// state file (a saved session) or null for signed out. When nothing answers at
-// screens.baseUrl and screens.start is set, it starts the server, waits for
-// it, and stops it after.
+// state file (a saved session) or null for signed out.
+//
+// {port} in screens.baseUrl, screens.start and screens.command is the
+// worktree's own port (.loop/port, written by `run.mjs worktree`; picked here
+// when there is none), also passed as LOOP_PORT. When screens.start is set,
+// this script starts the server itself, waits for it, and stops it after. If
+// something already answers at screens.baseUrl then, it is a server this
+// script did not start (another checkout's, or one left running), so it shoots
+// nothing and reports it as a problem: the maintainer's own server once held
+// the loop's port, and previews judged screens of the wrong code. With no
+// screens.start, the project serves its own screens and whatever answers is shot.
 //
 // When screens.command is set, that command is run instead, with LOOP_SHOTS
-// (the routes as JSON), LOOP_SHOTS_OUT (the folder) and LOOP_SHOTS_SCROLL_TO
-// in its environment; it must write report.json there in the shape below.
+// (the routes as JSON), LOOP_SHOTS_OUT (the folder), LOOP_SHOTS_SCROLL_TO and
+// LOOP_PORT in its environment; it must write report.json there in the shape
+// below.
 //
 // Prints { ok, out, shots: [file], problems: [text] }: a page that answers
 // with an error status, logs a browser error or scrolls sideways is a
-// problem, and the UI gate reports each one.
+// problem, and the UI gate reports each one. A refusal prints
+// { ok: false, reason, problems: [reason] }.
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { takeHeavyLock } from './lib/heavy-lock.mjs'
 import { LOOP_DIR, ROOT, loopConfig } from './lib/loop-config.mjs'
+import { DEFAULT_PORTS, pickPort, recordedPort, screensWithPort, usesPort } from './lib/port.mjs'
 
 const arg = (name) => {
   const i = process.argv.indexOf(`--${name}`)
@@ -51,8 +62,14 @@ const out = (value) => {
   process.exit(0)
 }
 const config = loopConfig()
-const screens = config.screens
-if (!screens) out({ ok: false, reason: 'This project has no screens setting, so there is nothing to shoot.' })
+if (!config.screens) out({ ok: false, reason: 'This project has no screens setting, so there is nothing to shoot.' })
+const port =
+  recordedPort(ROOT) ??
+  (usesPort(config) ? await pickPort({ root: ROOT, range: config.worktree?.ports ?? DEFAULT_PORTS }) : null)
+if (usesPort(config) && !port)
+  out({ ok: false, reason: 'The screens settings use {port}, and no free port was found for this checkout.' })
+const screens = screensWithPort(config.screens, port)
+const portEnv = port ? { LOOP_PORT: String(port) } : {}
 const roles = screens.roles ?? { anonymous: null }
 const firstRole = Object.keys(roles)[0] ?? 'anonymous'
 const routes = (arg('routes') ?? '')
@@ -84,6 +101,22 @@ const answers = async (url) => {
     return true
   } catch {
     return false
+  }
+}
+
+/** Who listens on the address's port, when lsof can tell: ": process 123 (node)". */
+function listener(url) {
+  try {
+    const { port, protocol } = new URL(url)
+    const r = spawnSync('lsof', ['-nP', `-iTCP:${port || (protocol === 'https:' ? 443 : 80)}`, '-sTCP:LISTEN', '-Fpc'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    const pid = r.stdout?.match(/^p(\d+)/m)?.[1]
+    const name = r.stdout?.match(/^c(.+)$/m)?.[1]
+    return pid ? `: process ${pid}${name ? ` (${name})` : ''}` : ''
+  } catch {
+    return ''
   }
 }
 
@@ -163,17 +196,28 @@ try {
       shell: true,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, LOOP_SHOTS: JSON.stringify(routes), LOOP_SHOTS_OUT: dir, LOOP_SHOTS_SCROLL_TO: scrollTo },
+      env: { ...process.env, ...portEnv, LOOP_SHOTS: JSON.stringify(routes), LOOP_SHOTS_OUT: dir, LOOP_SHOTS_SCROLL_TO: scrollTo },
     })
     if (!existsSync(join(dir, 'report.json')))
       out({ ok: false, reason: `No screenshots were taken. The command said:\n${`${r.stdout}${r.stderr}`.slice(-2000)}` })
   } else {
-    if (!(await answers(screens.baseUrl))) {
+    const already = await answers(screens.baseUrl)
+    if (already && screens.start) {
+      const reason = `Something this script did not start already answers at ${screens.baseUrl}${listener(screens.baseUrl)}. It may serve another checkout's code, so nothing was shot. Stop it, or give this worktree another port in .loop/port, and shoot again.`
+      out({ ok: false, reason, problems: [reason] })
+    }
+    if (!already) {
       if (!screens.start)
         out({ ok: false, reason: `Nothing answers at ${screens.baseUrl} and screens.start isn't set.` })
-      server = spawn(screens.start, { cwd: ROOT, shell: true, detached: true, stdio: 'ignore' })
+      server = spawn(screens.start, { cwd: ROOT, shell: true, detached: true, stdio: 'ignore', env: { ...process.env, ...portEnv } })
+      let exited = null
+      server.on('exit', (code) => (exited = code ?? 'a signal'))
       const until = Date.now() + 180000
-      while (!(await answers(screens.baseUrl)) && Date.now() < until) await sleep(2000)
+      while (exited === null && !(await answers(screens.baseUrl)) && Date.now() < until) await sleep(2000)
+      if (exited !== null) {
+        server = null
+        out({ ok: false, reason: `"${screens.start}" exited with ${exited} before anything answered at ${screens.baseUrl}.` })
+      }
       if (!(await answers(screens.baseUrl)))
         out({ ok: false, reason: `Started "${screens.start}" but nothing answered at ${screens.baseUrl} within 3 minutes.` })
     }
