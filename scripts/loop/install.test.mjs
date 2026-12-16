@@ -111,3 +111,31 @@ describe('install.mjs --sync', () => {
     assert.match(r.out, /no \.claude\/build-loop\.manifest\.json/)
   })
 })
+
+// The maintainer's guide works in this repo only, so it is never installed,
+// and every loop file and script it tells the maintainer to use exists.
+describe('the loop-maintain skill', () => {
+  const skill = join(SOURCE, '.claude/skills/loop-maintain/SKILL.md')
+
+  it('names itself and says when to use it', () => {
+    const text = read(skill)
+    assert.match(text, /^---\nname: loop-maintain\ndescription: \S.{40,}\n---\n/)
+  })
+
+  it('names only loop files and scripts that exist here', () => {
+    const named = [...new Set(read(skill).match(/(?:scripts\/loop|\.claude)\/[\w./-]+\.(?:mjs|js|md|json)\b/g) ?? [])]
+    assert.ok(named.length >= 6, named.join(', '))
+    const absent = named.filter((p) => p !== '.claude/build-loop.manifest.json' && !existsSync(join(SOURCE, p)))
+    assert.deepEqual(absent, [])
+    assert.match(read(skill), /node install\.mjs --sync/)
+    assert.match(read(skill), /run\.mjs proposals --close/)
+  })
+
+  it('is not installed into a project', () => {
+    const src = source()
+    const target = project()
+    assert.equal(sh(src, 'node', ['install.mjs', target]).status, 0)
+    assert.equal(existsSync(join(target, '.claude/skills/loop-maintain')), false)
+    assert.ok(existsSync(join(target, '.claude/skills/build-loop/SKILL.md')))
+  })
+})
