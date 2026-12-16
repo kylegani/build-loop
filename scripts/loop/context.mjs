@@ -224,7 +224,7 @@ const parts = [
     ? [
         '## How your files connect',
         '',
-        'From the code graph of this branch. Check what uses a file before changing what it exports. Ask the graph before searching wide: `graphify affected <file or Symbol> --depth 1` (what depends on it), `graphify explain <Symbol>` (its connections), `graphify path "A" "B"`. It is code only and lags your own uncommitted edits.',
+        'From the code graph of this branch. Check what uses a file before changing what it exports. It is code only and lags your own uncommitted edits.',
         '',
         ...graphed,
       ]

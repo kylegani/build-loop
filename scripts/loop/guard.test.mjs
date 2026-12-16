@@ -7,7 +7,6 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { searchedSymbol } from './graph-nudge.mjs'
 import {
   LOOP_DIR,
   MAIN_ROOT,
@@ -21,7 +20,6 @@ import {
 } from './lib/loop-config.mjs'
 
 const GUARD = fileURLToPath(new URL('./guard.mjs', import.meta.url))
-const NUDGE = fileURLToPath(new URL('./graph-nudge.mjs', import.meta.url))
 const config = {
   ...loopConfig(),
   heavyCommands: [...loopConfig().heavyCommands, 'npm run build', 'pnpm test:e2e'],
@@ -595,25 +593,5 @@ describe('the security skills', () => {
     assert.match(text, /abuse:/)
     assert.match(text, /riskPaths/)
     assert.match(text, /\[unit\][^\n]*\[e2e\]|\[e2e\][^\n]*\[unit\]/)
-  })
-})
-
-describe('the graph nudge', () => {
-  it('reads a search for one code name, and nothing else', () => {
-    assert.equal(searchedSymbol('Grep', { pattern: 'InvoiceService' }), 'InvoiceService')
-    assert.equal(searchedSymbol('Grep', { pattern: '\\bcreateInvoice\\b' }), 'createInvoice')
-    assert.equal(searchedSymbol('Bash', { command: 'rg -n "useCurrentUser" src | head' }), 'useCurrentUser')
-    assert.equal(searchedSymbol('Glob', { pattern: 'src/**/InvoiceList.tsx' }), 'InvoiceList')
-    assert.equal(searchedSymbol('Grep', { pattern: 'TODO|FIXME' }), null)
-    assert.equal(searchedSymbol('Grep', { pattern: 'invoice' }), null)
-    assert.equal(searchedSymbol('Bash', { command: 'ls src' }), null)
-  })
-
-  it('never stops the main session', () => {
-    const r = spawnSync('node', [NUDGE], {
-      input: JSON.stringify({ tool_name: 'Grep', tool_input: { pattern: 'InvoiceService' } }),
-      encoding: 'utf8',
-    })
-    assert.equal(r.status, 0)
   })
 })

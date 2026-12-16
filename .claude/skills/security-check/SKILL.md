@@ -1,6 +1,6 @@
 ---
 name: security-check
-description: Review a change for security regressions. Use as the security gate of the build loop, and before reporting done any change to request handlers, auth, permissions, a public or integration API, file handling, emails, background jobs or dependencies.
+description: Review a change for security regressions. Use in the access gate of the build loop, and before reporting done any change to request handlers, auth, permissions, a public or integration API, file handling, emails, background jobs or dependencies.
 ---
 
 # Security review

@@ -22,7 +22,9 @@
 //             [--sha256 <hex>]             the push; or read them from a file in .loop/
 //                                          and remove it. --sha256 refuses a file whose
 //                                          text isn't what the workflow wrote.
-//                                          Prints { ok, path, committed, stopped } or
+//                                          gates (each gate's verdict and commit) merge by
+//                                          gate. Prints { ok, path, committed, stopped,
+//                                          context } (context: what the run has read) or
 //                                          { ok: false, reason }
 //   save      --slug s --name report.md    write stdin to a file in the run folder; or
 //             --json-file .loop/x.json     take {"text"} from a file in .loop/; --commit
@@ -147,19 +149,21 @@ function commitRunFile(path, slug, name) {
   return { committed: true }
 }
 
-if (command === 'usage') {
+/** What the running run has read so far, from its transcripts; 0 when they can't be read. */
+function spentSoFar() {
   try {
-    out(
-      JSON.parse(
-        execFileSync('node', [join(ROOT, 'scripts/loop/cost.mjs'), '--latest', '--peek'], {
-          encoding: 'utf8',
-        }),
-      ),
+    return JSON.parse(
+      execFileSync('node', [join(ROOT, 'scripts/loop/cost.mjs'), '--latest', '--peek'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
     )
   } catch (error) {
-    out({ context: 0, error: String(error.message).slice(0, 200) })
+    return { context: 0, error: String(error.message).slice(0, 200) }
   }
 }
+
+if (command === 'usage') out(spentSoFar())
 
 if (command === 'worktree') {
   const config = loopConfig()
@@ -241,7 +245,7 @@ if (command === 'worktree') {
 if (command === 'start') {
   // The loop's own scripts must parse: a broken edit stops a run here, not at
   // teardown.
-  for (const file of ['run.mjs', 'guard.mjs', 'graph-nudge.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs', 'deploy-checklist.mjs', 'lib/port.mjs']) {
+  for (const file of ['run.mjs', 'guard.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs', 'deploy-checklist.mjs', 'lib/port.mjs']) {
     try {
       execFileSync('node', ['--check', join(ROOT, 'scripts/loop', file)], { stdio: 'pipe' })
     } catch (error) {
@@ -315,6 +319,8 @@ if (command === 'start') {
       .filter(([id, t]) => t.status !== 'done' && !id.startsWith('follow-'))
       .map(([id]) => id),
     graph: config.graph !== false && hasGraph(ROOT),
+    // Each gate's last verdict, findings and gated commit.
+    gates: state.gates ?? {},
     lessons: lessons(),
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
   })
@@ -347,6 +353,9 @@ if (command === 'state') {
   Object.assign(state.tasks, update.tasks ?? {})
   if (update.followUps) state.followUps = update.followUps
   if (update.pendingTasks) state.pendingTasks = update.pendingTasks
+  // Each gate's last verdict and the commit it judged, so a later pass of
+  // this slug reviews only what changed since.
+  if (update.gates) state.gates = { ...(state.gates ?? {}), ...update.gates }
   state.updated = new Date().toISOString()
   mkdirSync(join(RUNS_DIR, slug), { recursive: true })
   writeFileSync(path, JSON.stringify(state, null, 2) + '\n')
@@ -357,7 +366,10 @@ if (command === 'state') {
   const commit = commitRunFile(path, slug, 'state')
   if (commit.reason)
     out({ ok: false, path: relative(ROOT, path), reason: `state.json was written but not committed: ${commit.reason}` })
-  out({ ok: true, path: relative(ROOT, path), committed: commit.committed, stopped: existsSync(STOP_FILE) })
+  // The spend so far comes back with every save, so the loop checks its budget
+  // after a wave without a separate usage call.
+  const { context = 0 } = spentSoFar()
+  out({ ok: true, path: relative(ROOT, path), committed: commit.committed, stopped: existsSync(STOP_FILE), context })
 }
 
 if (command === 'save') {

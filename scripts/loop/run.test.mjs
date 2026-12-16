@@ -31,6 +31,13 @@ describe('run.mjs state', () => {
     assert.equal(existsSync(join(r.root, '.loop/state-1.json')), false)
   })
 
+  it('returns what the run has read so far, so the loop needs no separate usage call', () => {
+    const r = repo()
+    const result = r.run('run.mjs', ['state', '--slug', 's', '--json', '{"tasks":{"a":{"status":"done"}}}'])
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    assert.equal(typeof result.json.context, 'number')
+  })
+
   it('commits only state.json, leaving other changes alone', () => {
     const r = repo()
     r.write('notes.txt', 'work in progress')
@@ -57,6 +64,19 @@ describe('run.mjs state', () => {
     r.write('.loop/state-3.json', `${payload}\n`)
     const result = r.run('run.mjs', ['state', '--slug', 's', '--json-file', '.loop/state-3.json', '--sha256', sha256(payload)])
     assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+  })
+})
+
+describe('run.mjs state, gate records', () => {
+  it("keeps each gate's last verdict and commit, merged gate by gate", () => {
+    const r = repo()
+    const first = { gates: { access: { sha: 'abc1234', pass: false, findings: ['[major] a.ts:1: open'] }, words: { sha: 'abc1234', pass: true, findings: [] } } }
+    r.run('run.mjs', ['state', '--slug', 's', '--json', JSON.stringify(first)])
+    const result = r.run('run.mjs', ['state', '--slug', 's', '--json', JSON.stringify({ gates: { access: { sha: 'def5678', pass: true, findings: [] } } })])
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    const state = JSON.parse(readFileSync(join(r.root, 'docs/build-loop/runs/s/state.json'), 'utf8'))
+    assert.equal(state.gates.access.sha, 'def5678')
+    assert.equal(state.gates.words.sha, 'abc1234')
   })
 })
 

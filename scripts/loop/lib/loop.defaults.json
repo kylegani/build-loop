@@ -33,12 +33,12 @@
   "strongWhen": {
     "builder": ["ui", "designRisk", "auth", "api", "risk"],
     "researcher": ["design"],
-    "gate": ["ui", "security", "preview"]
+    "gate": ["ui", "access", "preview"]
   },
-  "modelsWhy": "The cheapest model each role's work allows. Haiku only relays script output. Sonnet runs checks and commits, writes the retro, reads official docs, builds tasks with no screen, access, API or risky path, and runs the gates that read logs and docs. Opus takes the judgement: the spec, readiness reviews, the security and UI gates, design previews and design research, fixers, the approver, and any builder whose task has a screen, a design risk, auth, the API or a risky path. A builder that returns nothing or stops part way is retried on the strong model. The owner (the owner flow) runs on Opus, because it builds, tests and commits a task on its own judgement. The cost report records each agent's model, so the retro can move a role up when its first-pass findings rise.",
+  "modelsWhy": "The cheapest model each role's work allows. Haiku only relays script output. Sonnet runs checks and commits, writes the retro, reads official docs, builds tasks with no screen, access, API or risky path, and runs the tests and words gates. Opus takes the judgement: the spec, reviews, the access and UI gates, design previews and design research, fixers, the approver, and any builder whose task has a screen, a design risk, auth, the API or a risky path. A follow-up task that edits one or two files off the risk paths builds on the cheaper model even in ui or auth: 34 of 46 builders ran on Opus in Minerva's first feature, one-edit follow-ups among them. A builder that returns nothing or stops part way is retried on the strong model. The owner (the owner flow) runs on Opus, because it builds, tests and commits a task on its own judgement. The cost report records each agent's model, so the retro can move a role up when its first-pass findings rise.",
 
   "flow": "waves",
-  "flowWhy": "How the Build, Verify and Fix stages work when a run passes no args.flow. \"waves\": a builder per task that can't run the heavy checks, an integrator per wave, seven gates, a few fixers. \"owner\": one owner per task, in dependency order within each group of connected tasks, writes the tests first, runs the checks and commits; a fresh reviewer reads each group cold; one review gate takes the place of readiness, copy and docs; one fixer. Run both on real changes and compare tokens per merged change, CI passing first time, hand-backs and wall-clock time (cost.md and costs.json record the flow), then make the winner the default.",
+  "flowWhy": "How the Build, Verify and Fix stages work when a run passes no args.flow. \"waves\": a builder per task that can't run the heavy checks, an integrator per wave, a few fixers. \"owner\": one owner per task, in dependency order within each group of connected tasks, writes the tests first, runs the checks and commits; a fresh reviewer reads each group cold; one fixer. Both flows run the same four gates (tests, ui, access, words). Run both on real changes and compare tokens per merged change, CI passing first time, hand-backs and wall-clock time (cost.md and costs.json record the flow), then make the winner the default.",
 
   "maxParallel": 2,
   "maxParallelWhy": "Agents at once. More than this runs through a usage allowance before any of them reports.",
@@ -81,7 +81,7 @@
   "projectDocs": [],
   "projectDocsWhy": "The repo's own rules (CLAUDE.md, AGENTS.md, CONTRIBUTING.md, architecture notes). Every agent treats them as the law.",
   "writingGuide": null,
-  "writingGuideWhy": "The repo's guide for words people read, if it has one. The copy gate judges against it.",
+  "writingGuideWhy": "The repo's guide for words people read, if it has one. The words gate judges against it.",
   "readiness": "docs/build-loop/readiness.md",
   "readinessWhy": "The bar every change is held to. Setup writes it from the template, cut to this stack.",
   "reading": {},
@@ -91,7 +91,7 @@
   "worktreeWhy": "Untracked files a run needs: copyFiles are copied (env files), linkPaths are linked to the main checkout's copy (large untracked folders such as seed data or fixtures, which a fresh worktree can't download or seed without). install is the install command, from the lockfile.",
 
   "graph": true,
-  "graphWhy": "Build a code-only graph of the run's branch with graphify (https://github.com/Graphify-Labs/graphify) when it is installed: local, tree-sitter, no tokens. Every builder's prepared reading then says what uses each file it owns and what each imports, agents are told to ask the graph before searching wide, and a hook points an agent's first search for a code name at the graph. Builders spent most of their turns searching for exactly that. Without graphify on the PATH, or with this set to false, the loop runs as before.",
+  "graphWhy": "Build a code-only graph of the run's branch with graphify (https://github.com/Graphify-Labs/graphify) when it is installed: local, tree-sitter, no tokens. Every builder's prepared reading then says what uses each file it owns and what each imports. Agents are no longer told to query the graph: prompts and a search hook got 27 graph queries against 1,419 searches in Minerva's first feature. Without graphify on the PATH, or with this set to false, the loop runs as before.",
 
   "checks": [],
   "checksWhy": "Every deterministic check, run by scripts/loop/checks.mjs before any gate agent reads a line. Each is { name, command, when?, files?, rerunFailed? }: `when` is a pattern a changed path must match for the check to run at all; `files` is a pattern that picks the changed files substituted for {files} in the command; `rerunFailed` is { pattern, command } for a test runner: pattern (one capture group) finds each failing test file in the output, and command reruns only those once with {files}. A pass on the rerun counts as flaky, not failed, and is reported as flaky. Setup copies what CI runs, so the two never disagree.",
