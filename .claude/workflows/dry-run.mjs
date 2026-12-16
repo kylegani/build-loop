@@ -7,6 +7,7 @@
 // flow, the saved task graph, and fixers merged into a few groups.
 // Run it after every change to build-loop.js (scripts/loop/self-check.mjs does):
 //   node .claude/workflows/dry-run.mjs
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -52,6 +53,7 @@ const finding = { severity: 'major', where: 'src/x.ts:4', problem: 'p', evidence
 function stubs(behaviour = {}) {
   const state = { running: 0, peak: 0, calls: [], logs: [], prompts: {}, models: {} }
   let checksRun = 0
+  const garbled = new Set()
   const agent = async (prompt, opts) => {
     state.running += 1
     state.peak = Math.max(state.peak, state.running)
@@ -61,7 +63,16 @@ function stubs(behaviour = {}) {
     await new Promise((r) => setTimeout(r, 2 + (prompt.length % 5)))
     state.running -= 1
     const l = opts.label
-    const stdout = (value) => ({ stdout: JSON.stringify(value) })
+    // behaviour.trailing: runners that add text after the JSON, as real ones
+    // add "[exited with code 0]". behaviour.garbleOnce: a label whose first
+    // answer isn't JSON at all.
+    const stdout = (value) => {
+      if (behaviour.garbleOnce === l && !garbled.has(l)) {
+        garbled.add(l)
+        return { stdout: 'The command printed nothing I could read.' }
+      }
+      return { stdout: `${JSON.stringify(value, null, 2)}${behaviour.trailing ?? ''}` }
+    }
     if (l === 'control:start') return stdout(behaviour.start ?? START)
     if (l.startsWith('control:state')) {
       state.types = { ...state.types, [l]: opts.agentType ?? null }
@@ -776,7 +787,7 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   const command = p.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs state')) || ''
   check(
     'the run state goes through a file in .loop/, so the shell command holds no quotes or backslashes',
-    /^node scripts\/loop\/run\.mjs state --slug \S+ --json-file \.loop\/state-1\.json$/.test(command) &&
+    /^node scripts\/loop\/run\.mjs state --slug \S+ --json-file \.loop\/state-1\.json --sha256 [0-9a-f]{64}$/.test(command) &&
       /Write tool/.test(p) &&
       /\{.*couldn't place.*\}/.test(p),
   )
@@ -816,6 +827,36 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
       /don't write that file yourself/.test(r.prompts.document) &&
       r.calls.indexOf('control:save-report') > r.calls.indexOf('document') &&
       ciAfter > -1,
+  )
+}
+
+// --- Runner output -------------------------------------------------------------------
+{
+  // Runners append "[exited with code 0]" after the JSON. Parsing from the first
+  // "{" to the end turned a passing CI result into "isn't JSON" (Minerva, first slice).
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { trailing: '\n[exited with code 0]\n' })
+  check(
+    "a runner's text after the JSON is ignored",
+    !r.error && r.out.ci && r.out.ci.state === 'pass' && /Mode: merge/.test(r.prompts.approve || ''),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { garbleOnce: 'control:risk' })
+  check(
+    'a runner whose answer is not JSON is run once more',
+    r.calls.filter((c) => c === 'control:risk').length === 2 && /Mode: merge/.test(r.prompts.approve || ''),
+  )
+}
+{
+  const brief = 'Café prices in ¥ and 🎉, "quoted" and \\ a backslash'
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a'), task('b', { brief, dependsOn: ['a'] })] })
+  const p = r.prompts['control:state-1'] || ''
+  const json = p.slice(p.indexOf('The JSON:\n') + 'The JSON:\n'.length)
+  const hex = createHash('sha256').update(json, 'utf8').digest('hex')
+  const command = p.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs state')) || ''
+  check(
+    "a payload's sha256 goes in the prompt and on the command line",
+    json.includes('Café') && command.endsWith(` --sha256 ${hex}`) && p.split(hex).length === 3,
   )
 }
 

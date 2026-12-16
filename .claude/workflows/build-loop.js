@@ -106,34 +106,121 @@ let CONFIG = {
 // prompt holds whole task briefs. loop-runner.md grants Write; a session opened
 // before it did loads the old type, so the runner says so and the save fails
 // with that reason instead of running as a general agent.
-const control = async (cmd, label, phaseName, tries = 2, payload = null) => {
+// A payload carries the sha256 of its JSON in the prompt and as --sha256 on
+// the command line, so the script can refuse a payload the runner changed: one
+// runner shortened a payload by hand (Minerva, first slice).
+// options.raw returns the runner's text as { ok, stdout } for a command that
+// prints no JSON (git); options.agentType runs the relay as another agent type,
+// for a command only that role may run.
+const control = async (cmd, label, phaseName, tries = 2, payload = null, options = {}) => {
+  const hash = payload ? sha256(payload.json) : null
+  const line = payload ? `${cmd} --sha256 ${hash}` : cmd
   const r = await agent(
     payload
-      ? `First write the JSON below, exactly as given and nothing else, to the file ${payload.path} under the repository root, with the Write tool (use the absolute path). If you have no Write tool, run nothing and return as stdout only {"ok":false,"reason":"The runner has no Write tool: restart the session so it loads loop-runner with Write."}. Otherwise run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${cmd}\n\nThe JSON:\n${payload.json}`
-      : `Run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${cmd}`,
+      ? `First write the JSON below, exactly as given and nothing else, to the file ${payload.path} under the repository root, with the Write tool (use the absolute path). Its sha256 is ${hash}. If you have no Write tool, run nothing and return as stdout only {"ok":false,"reason":"The runner has no Write tool: restart the session so it loads loop-runner with Write."}. Otherwise run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${line}\n\nThe JSON:\n${payload.json}`
+      : `Run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${line}`,
     {
       label: `control:${label}`,
       phase: phaseName || (label === 'start' ? 'Preflight' : label === 'finish' ? 'Teardown' : 'Build'),
       schema: RUNNER,
       effort: 'low',
       ...(A.model || (CONFIG.models && CONFIG.models.runner) ? { model: A.model || CONFIG.models.runner } : {}),
-      ...(CONFIG.useAgentTypes && A.useAgentTypes !== false ? { agentType: 'loop-runner' } : {}),
+      ...(CONFIG.useAgentTypes && A.useAgentTypes !== false ? { agentType: options.agentType || 'loop-runner' } : {}),
     },
   ).catch((e) => {
     log(`The runner for "${label}" failed: ${(e && e.message) || e}`)
     return null
   })
-  // A runner that fails (an API error, a false flag) is tried again, then
-  // reported as a runner failure, never as something the script said.
-  if (!r || !r.stdout)
-    return tries > 1
-      ? control(cmd, label, phaseName, tries - 1, payload)
-      : { ok: false, runnerFailed: true, reason: `The runner agent for "${label}" returned nothing twice.` }
-  try {
-    return JSON.parse(r.stdout.slice(r.stdout.indexOf('{')))
-  } catch {
-    return { ok: false, runnerFailed: true, reason: `The runner agent for "${label}" returned output that isn't JSON.` }
+  // A runner that fails (an API error, a false flag) or returns text with no
+  // JSON in it is tried once more, then reported as a runner failure, never as
+  // something the script said.
+  const parsed = r && r.stdout ? (options.raw ? { ok: true, stdout: r.stdout } : firstJson(r.stdout)) : undefined
+  if (parsed && typeof parsed === 'object') return parsed
+  if (tries > 1) return control(cmd, label, phaseName, tries - 1, payload, options)
+  return {
+    ok: false,
+    runnerFailed: true,
+    reason: r && r.stdout ? `The runner agent for "${label}" returned output that isn't JSON, twice.` : `The runner agent for "${label}" returned nothing twice.`,
   }
+}
+// The first complete JSON object in a runner's text. Runners add text after
+// it ("[exited with code 0]"), and parsing from the first "{" to the end made
+// a passing CI result "isn't JSON".
+function firstJson(text) {
+  for (let start = text.indexOf('{'); start !== -1; start = text.indexOf('{', start + 1)) {
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let i = start; i < text.length; i++) {
+      const c = text[i]
+      if (inString) {
+        if (escaped) escaped = false
+        else if (c === '\\') escaped = true
+        else if (c === '"') inString = false
+      } else if (c === '"') inString = true
+      else if (c === '{') depth += 1
+      else if (c === '}' && --depth === 0) {
+        try {
+          return JSON.parse(text.slice(start, i + 1))
+        } catch {
+          break
+        }
+      }
+    }
+  }
+  return undefined
+}
+// SHA-256 of a string's UTF-8 bytes, as hex. The workflow has no crypto
+// module, so it is written out here; the dry run checks it against Node's.
+function sha256(text) {
+  const bytes = []
+  for (const ch of text) {
+    const c = ch.codePointAt(0)
+    if (c < 0x80) bytes.push(c)
+    else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 63))
+    else if (c < 0x10000) bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
+    else bytes.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
+  }
+  const bits = bytes.length * 8
+  bytes.push(0x80)
+  while (bytes.length % 64 !== 56) bytes.push(0)
+  const high = Math.floor(bits / 2 ** 32)
+  for (const n of [high, bits >>> 0]) bytes.push((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255)
+  const K = []
+  const H = []
+  for (let n = 2; K.length < 64; n++) {
+    let prime = true
+    for (let d = 2; d * d <= n; d++) if (n % d === 0) prime = false
+    if (!prime) continue
+    if (H.length < 8) H.push((Math.pow(n, 1 / 2) * 2 ** 32) | 0)
+    K.push((Math.pow(n, 1 / 3) * 2 ** 32) | 0)
+  }
+  const rot = (x, n) => (x >>> n) | (x << (32 - n))
+  const W = new Array(64)
+  for (let off = 0; off < bytes.length; off += 64) {
+    for (let i = 0; i < 16; i++)
+      W[i] = (bytes[off + i * 4] << 24) | (bytes[off + i * 4 + 1] << 16) | (bytes[off + i * 4 + 2] << 8) | bytes[off + i * 4 + 3]
+    for (let i = 16; i < 64; i++) {
+      const s0 = rot(W[i - 15], 7) ^ rot(W[i - 15], 18) ^ (W[i - 15] >>> 3)
+      const s1 = rot(W[i - 2], 17) ^ rot(W[i - 2], 19) ^ (W[i - 2] >>> 10)
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0
+    }
+    let [a, b, c, d, e, f, g, h] = H
+    for (let i = 0; i < 64; i++) {
+      const t1 = (h + (rot(e, 6) ^ rot(e, 11) ^ rot(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + W[i]) | 0
+      const t2 = ((rot(a, 2) ^ rot(a, 13) ^ rot(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0
+      h = g
+      g = f
+      f = e
+      e = (d + t1) | 0
+      d = c
+      c = b
+      b = a
+      a = (t1 + t2) | 0
+    }
+    ;[a, b, c, d, e, f, g, h].forEach((v, i) => (H[i] = (H[i] + v) | 0))
+  }
+  return H.map((v) => (v >>> 0).toString(16).padStart(8, '0')).join('')
 }
 const quote = (value) => `'${JSON.stringify(value).replace(/'/g, "'\\''")}'`
 // The run state carries whole task briefs, full of quotes, apostrophes and
