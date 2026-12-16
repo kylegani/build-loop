@@ -66,7 +66,7 @@ export const meta = {
 // Acceptance statements are tagged [unit], [e2e], [ui], [deployed] or
 // [script] for the check that proves them.
 // ---------------------------------------------------------------------------
-const VERSION = '2.0'
+const VERSION = '2.1'
 const A = args || {}
 if (!A.goal) throw new Error('build-loop needs args.goal')
 const SLUG = A.slug || 'change'
