@@ -476,6 +476,24 @@ describe('how the guard is wired', () => {
   })
 })
 
+describe('the tools each agent type has', () => {
+  const agents = join(ROOT, '.claude/agents')
+  const toolsOf = (role) =>
+    /^tools: (.*)$/m
+      .exec(readFileSync(join(agents, `${role}.md`), 'utf8'))[1]
+      .split(',')
+      .map((t) => t.trim())
+      .filter((t) => !t.startsWith('mcp__'))
+  const roles = readdirSync(agents)
+    .filter((f) => f.startsWith('loop-'))
+    .map((f) => f.replace(/\.md$/, ''))
+
+  it('takes Bash from the researcher, which reads the web', () => {
+    assert.deepEqual(toolsOf('loop-researcher'), ['Read', 'Write', 'Grep', 'Glob', 'Skill', 'ToolSearch', 'WebFetch', 'WebSearch'])
+    assert.doesNotMatch(readFileSync(join(agents, 'loop-researcher.md'), 'utf8'), /matcher: Bash\n/)
+  })
+})
+
 describe('the graph nudge', () => {
   it('reads a search for one code name, and nothing else', () => {
     assert.equal(searchedSymbol('Grep', { pattern: 'InvoiceService' }), 'InvoiceService')
