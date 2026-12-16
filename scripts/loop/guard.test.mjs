@@ -570,6 +570,22 @@ describe('the installer', () => {
   })
 })
 
+describe('the security skills', () => {
+  it('has the security gate check sessions, races, lockouts, identity claims, block lists, sibling actions and a second actor', () => {
+    const text = readFileSync(join(ROOT, '.claude/skills/security-check/SKILL.md'), 'utf8')
+    for (const pattern of [
+      /\*\*Session lifetime and renewal\.\*\*/,
+      /\*\*Limits under parallel requests\.\*\*/,
+      /\*\*Locking out someone else\.\*\*/,
+      /\*\*Identity provider claims\.\*\*(?=[^\n]*hosted domain)(?=[^\n]*email_verified)/,
+      /\*\*Block lists are complete\.\*\*/,
+      /\*\*Sibling actions share one rule\.\*\*[^\n]*send, resend[^\n]*accept/,
+      /\*\*A second actor in every test of a guarded write\.\*\*/,
+    ])
+      assert.match(text, pattern)
+  })
+})
+
 describe('the graph nudge', () => {
   it('reads a search for one code name, and nothing else', () => {
     assert.equal(searchedSymbol('Grep', { pattern: 'InvoiceService' }), 'InvoiceService')
