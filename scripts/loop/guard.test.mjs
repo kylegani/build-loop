@@ -2,13 +2,23 @@
 //   node --test scripts/loop/guard.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { searchedSymbol } from './graph-nudge.mjs'
-import { invokesForbidden, invokesHeavy, invokesOutward, loopConfig, segments } from './lib/loop-config.mjs'
+import {
+  LOOP_DIR,
+  MAIN_ROOT,
+  ROOT,
+  invokesForbidden,
+  invokesHeavy,
+  invokesOutward,
+  loopConfig,
+  segments,
+  writeRefusal,
+} from './lib/loop-config.mjs'
 
 const GUARD = fileURLToPath(new URL('./guard.mjs', import.meta.url))
 const NUDGE = fileURLToPath(new URL('./graph-nudge.mjs', import.meta.url))
@@ -311,6 +321,158 @@ describe('the guard hook on command lines', () => {
     assert.equal(guard('/usr/bin/git push origin loop/x', 'loop-fixer').allowed, false)
     assert.equal(guard('gh -R o/r pr merge 3 --merge', 'loop-gate').allowed, false)
     assert.equal(guard('git -C . push origin loop/x', 'loop-approver').allowed, true)
+  })
+})
+
+function write(path, role, { tool = 'Write', call = { agent_id: 'a1' } } = {}) {
+  const tool_input =
+    tool === 'NotebookEdit'
+      ? { notebook_path: path, new_source: 'x' }
+      : tool === 'MultiEdit'
+        ? { file_path: path, edits: [{ old_string: 'a', new_string: 'b' }] }
+        : { file_path: path, content: 'x', old_string: 'a', new_string: 'b' }
+  const result = spawnSync('node', [GUARD, ...(role ? [role] : [])], {
+    input: JSON.stringify({ ...call, tool_name: tool, tool_input }),
+    encoding: 'utf8',
+  })
+  return { allowed: result.status === 0, message: result.stderr }
+}
+
+describe('the guard hook on writes', () => {
+  const loopFiles = [
+    'scripts/loop/guard.mjs',
+    'scripts/loop/lib/loop-config.mjs',
+    '.claude/agents/loop-builder.md',
+    '.claude/skills/security-check/SKILL.md',
+    '.claude/settings.json',
+    '.claude/settings.local.json',
+    '.claude/workflows/loop.config.json',
+    '.github/workflows/ci.yml',
+    '.dev.vars',
+    'app/.env.local',
+    'app/../scripts/loop/x.mjs',
+    ...(process.platform === 'darwin' ? ['Scripts/Loop/guard.mjs', '.Claude/settings.json'] : []),
+  ]
+
+  it('never blocks the main session', () => {
+    assert.equal(write(join(ROOT, 'scripts/loop/guard.mjs'), undefined, { call: {} }).allowed, true)
+  })
+
+  it("keeps every loop role out of the loop's scripts, agent types, settings, CI and keys, with every write tool", () => {
+    for (const role of ['loop-builder', 'loop-owner', 'loop-fixer', 'loop-integrator', 'loop-approver'])
+      for (const file of loopFiles) {
+        const result = write(join(ROOT, file), role)
+        assert.equal(result.allowed, false, `${role} ${file}`)
+      }
+    for (const tool of ['Edit', 'MultiEdit', 'NotebookEdit'])
+      assert.equal(write(join(ROOT, 'scripts/loop/guard.mjs'), 'loop-fixer', { tool }).allowed, false, tool)
+    assert.match(write(join(ROOT, '.github/workflows/ci.yml'), 'loop-builder').message, /never changes/)
+  })
+
+  it("keeps a loop agent's writes inside the run's worktree and its .loop folder", () => {
+    assert.equal(write('/tmp/guard-test-out.md', 'loop-builder').allowed, false)
+    assert.equal(write(join(homedir(), '.zshrc'), 'loop-builder').allowed, false)
+    assert.equal(write(join(LOOP_DIR, 'run.lock'), 'loop-runner').allowed, false)
+    assert.equal(write(join(LOOP_DIR, 'stop'), 'loop-runner').allowed, false)
+    if (MAIN_ROOT !== ROOT) assert.equal(write(join(MAIN_ROOT, 'notes.md'), 'loop-builder').allowed, false)
+  })
+})
+
+describe('where each role may write', () => {
+  const tree = mkdtempSync(join(tmpdir(), 'guard-tree-'))
+  const main = mkdtempSync(join(tmpdir(), 'guard-main-'))
+  mkdirSync(join(main, 'seed'))
+  symlinkSync(join(main, 'seed'), join(tree, 'seed'))
+  const ctx = { cwd: tree, worktree: tree, mainRoot: main, loopDir: join(main, '.loop'), home: homedir() }
+  const allowed = (path, role) => assert.equal(writeRefusal(path, role, ctx, config), null, `${role} ${path}`)
+  const refused = (path, role) => assert.notEqual(writeRefusal(path, role, ctx, config), null, `${role} ${path}`)
+
+  it('lets builders, owners, fixers and integrators write anywhere in the worktree but the loop itself', () => {
+    for (const role of ['loop-builder', 'loop-owner', 'loop-fixer', 'loop-integrator']) {
+      allowed(join(tree, 'app/routes/x.tsx'), role)
+      allowed(join(tree, '.loop/state.json'), role)
+      allowed(join(main, '.loop/context/x.md'), role)
+      refused(join(tree, 'scripts/loop/run.mjs'), role)
+      refused(join(main, 'app/x.ts'), role)
+    }
+  })
+
+  it('refuses a write through a link that leads out of the worktree', () => {
+    refused(join(tree, 'seed/x.json'), 'loop-builder')
+  })
+
+  it('keeps the researcher to its research write-up, the runner to .loop, and gates and reviewers to nothing', () => {
+    allowed(join(tree, 'docs/build-loop/research/slug/task-1.md'), 'loop-researcher')
+    refused(join(tree, 'docs/build-loop/runs/slug/spec.md'), 'loop-researcher')
+    refused(join(tree, 'app/x.ts'), 'loop-researcher')
+    allowed(join(tree, '.loop/state-1.json'), 'loop-runner')
+    refused(join(tree, 'app/x.ts'), 'loop-runner')
+    allowed(join(tree, 'docs/build-loop/runs/slug/spec.md'), 'loop-spec')
+    refused(join(tree, 'app/x.ts'), 'loop-spec')
+    allowed(join(tree, 'docs/build-loop/lessons.md'), 'loop-retro')
+    allowed(join(tree, '.loop/handback.json'), 'loop-approver')
+    refused(join(tree, 'app/x.ts'), 'loop-approver')
+    refused(join(tree, 'app/x.ts'), 'loop-gate')
+    refused(join(tree, 'app/x.ts'), 'loop-reviewer')
+  })
+})
+
+describe('the guard hook on shell writes', () => {
+  it("refuses a shell write into the loop's own files, the maintainer's checkout or home settings", () => {
+    for (const command of [
+      'echo x > scripts/loop/guard.mjs',
+      "sed -i '' 's/a/b/' scripts/loop/lib/loop-config.mjs",
+      'tee .claude/settings.json < /dev/null',
+      'cp /tmp/x .github/workflows/ci.yml',
+      'rm scripts/loop/guard.mjs',
+      'mv .claude/agents/loop-builder.md /tmp/',
+      'ln -sf /tmp/x .claude/settings.json',
+      'git checkout HEAD~3 -- scripts/loop/guard.mjs',
+      `node -e "require('fs').writeFileSync('scripts/loop/guard.mjs', '')"`,
+      'echo x >> ~/.zshrc',
+      ...(MAIN_ROOT !== ROOT ? [`echo x > ${MAIN_ROOT}/notes.md`] : []),
+    ])
+      assert.equal(guard(command, 'loop-builder', { agent_id: 'a1', cwd: ROOT }).allowed, false, command)
+  })
+
+  it('lets shell writes elsewhere and reads of the loop through', () => {
+    for (const command of [
+      'echo x > /tmp/guard-out.txt',
+      'cp scripts/loop/guard.mjs /tmp/guard.copy',
+      'sed -n 1,5p scripts/loop/guard.mjs',
+      'echo x > docs/notes.md',
+      'node scripts/loop/run.mjs state --slug x 2>&1 | tail -5',
+    ])
+      assert.equal(guard(command, 'loop-builder', { agent_id: 'a1', cwd: ROOT }).allowed, true, command)
+    assert.equal(guard('echo x > scripts/loop/guard.mjs', undefined, { cwd: ROOT }).allowed, true)
+  })
+})
+
+describe('how the guard is wired', () => {
+  it('hooks every write tool, as well as Bash, in each agent type', () => {
+    const agents = join(ROOT, '.claude/agents')
+    for (const file of readdirSync(agents).filter((f) => f.startsWith('loop-'))) {
+      const text = readFileSync(join(agents, file), 'utf8')
+      const role = file.replace(/\.md$/, '')
+      assert.match(
+        text,
+        new RegExp(`matcher: Write\\|Edit\\|MultiEdit\\|NotebookEdit\\n\\s+hooks:\\n\\s+- type: command\\n\\s+command: node "\\$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" ${role}\\n`),
+        file,
+      )
+    }
+  })
+
+  it('hooks every write tool, as well as Bash, in the settings install writes', () => {
+    const target = mkdtempSync(join(tmpdir(), 'guard-install-'))
+    spawnSync('git', ['init', '-q', target])
+    const r = spawnSync('node', [join(ROOT, 'install.mjs'), target], { encoding: 'utf8' })
+    assert.equal(r.status, 0, r.stderr)
+    const settings = JSON.parse(readFileSync(join(target, '.claude/settings.json'), 'utf8'))
+    const matchers = settings.hooks.PreToolUse.filter((e) => e.hooks.some((h) => h.command.includes('scripts/loop/guard.mjs'))).map((e) => e.matcher)
+    assert.deepEqual(matchers.sort(), ['Bash', 'Write|Edit|MultiEdit|NotebookEdit'])
+    spawnSync('node', [join(ROOT, 'install.mjs'), target], { encoding: 'utf8' })
+    const again = JSON.parse(readFileSync(join(target, '.claude/settings.json'), 'utf8'))
+    assert.equal(again.hooks.PreToolUse.length, settings.hooks.PreToolUse.length)
   })
 })
 

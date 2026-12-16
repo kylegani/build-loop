@@ -12,8 +12,8 @@
 //     machine: one run and one heavy process at a time, whichever checkout
 //     they started in.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { codeLiterals, parseShell } from './shell.mjs'
 
@@ -818,6 +818,164 @@ export function forbiddenReason(command, config = loopConfig(), ctx = {}) {
 /** True when a command touches a protected branch, production, or anything no loop agent may run. */
 export function invokesForbidden(command, config = loopConfig(), ctx = {}) {
   return Boolean(forbiddenReason(command, config, ctx))
+}
+
+// Where loop agents may write. A run works in its own worktree; the loop's
+// own scripts, agent types, skills, settings, CI and the keys stay as the
+// owner set them, whatever the role. The lock and stop files in .loop/ are
+// the scripts' alone.
+const CONTROL_FILES = new Set(['run.lock', 'heavy.lock', 'stop', 'graph-refresh.lock', 'guard-debug', 'guard.log'])
+
+/** The run's worktree, from the run lock, else the checkout this file sits in. */
+export function runWorktree() {
+  try {
+    const lock = JSON.parse(readFileSync(RUN_LOCK, 'utf8'))
+    if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(lock.slug ?? '')) {
+      const path = join(WORKTREES_DIR, `loop-${lock.slug}`)
+      if (existsSync(path)) return path
+    }
+  } catch {}
+  return ROOT
+}
+
+// A path with every link in the part that exists followed, so a link inside
+// the worktree can't lead a write out of it.
+function realish(path) {
+  let dir = path
+  const rest = []
+  while (!existsSync(dir)) {
+    const up = dirname(dir)
+    if (up === dir) return path
+    rest.unshift(basename(dir))
+    dir = up
+  }
+  try {
+    return join(realpathSync.native(dir), ...rest)
+  } catch {
+    return path
+  }
+}
+
+// The path relative to root when it sits inside it, else null.
+function within(path, root) {
+  if (!root) return null
+  for (const r of new Set([root, realish(root)])) {
+    const rel = relative(fold(r), fold(path))
+    if (rel === '' || !(rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel))) return rel
+  }
+  return null
+}
+
+const underPath = (rel, prefix) => {
+  const p = fold(prefix).replace(/\/+$/, '')
+  return rel === p || rel.startsWith(`${p}/`)
+}
+
+/** True when a path inside a checkout belongs to the loop or holds keys. */
+export function protectedPath(rel, config = loopConfig()) {
+  const parts = fold(rel).split(/[\\/]+/).filter(Boolean)
+  if (parts.some((p) => p === '.claude' || p === '.github' || p === '.git')) return true
+  if (parts[0] === 'scripts' && parts[1] === 'loop') return true
+  if (parts.at(-1) === 'loop.config.json') return true
+  if (parts.length && isExactKey(parts.at(-1), keyFiles(config))) return true
+  return (config.protectedPaths ?? []).some((p) => underPath(parts.join('/'), p))
+}
+
+const PROTECTED_MESSAGE = (what) =>
+  `A loop agent never changes ${what}: the loop's own scripts, agent types, skills, settings, CI and the keys stay as the owner set them. Say in your result what you needed changed, and the lead will decide.`
+
+/**
+ * Why a loop agent may not write a file with Write, Edit, MultiEdit or
+ * NotebookEdit, or null. ctx: { cwd, worktree, mainRoot, loopDir, home }.
+ * A role in writeScopes writes only under the paths listed for it there
+ * (".loop/" stands for the worktree's .loop/ and the shared one); any other
+ * role writes anywhere in the worktree but the loop's own files.
+ */
+export function writeRefusal(path, role, ctx, config = loopConfig()) {
+  const name = String(role).replace(/^loop-/, '')
+  if (typeof path !== 'string' || !path) return `A ${name} names the file it writes.`
+  const scopes = config.writeScopes?.[role] ?? null
+  const scopeMessage = `A ${name} writes only to ${scopes?.length ? scopes.join(' and ') : 'nothing: it changes no file'}.`
+  const abs = resolve(ctx.cwd ?? ctx.worktree, path.replace(/^~(?=\/|$)/, ctx.home ?? '~'))
+  for (const p of new Set([abs, realish(abs)])) {
+    const shared = within(p, ctx.loopDir)
+    if (shared !== null) {
+      if (CONTROL_FILES.has(shared.split(/[\\/]/)[0])) return `The loop's own scripts keep ${p}; no agent writes it.`
+      if (scopes && !scopes.includes('.loop/')) return scopeMessage
+      continue
+    }
+    const rel = within(p, ctx.worktree)
+    if (rel === null)
+      return `A ${name} writes only inside the run's worktree (${ctx.worktree}) and its .loop/ folder, not ${p}.`
+    if (protectedPath(rel, config)) return PROTECTED_MESSAGE(rel)
+    if (scopes && !scopes.some((s) => (s === '.loop/' ? rel.split(/[\\/]/)[0] === '.loop' : underPath(rel, s)))) return scopeMessage
+  }
+  return null
+}
+
+// The files a command writes, as far as its words say: redirections, and
+// the files of tee, cp, mv, rm, ln, sed -i and the like.
+function writeTargets(run) {
+  const w = runnerless(run.words)
+  if (!w.length) return []
+  const name = base(w[0].text)
+  const args = w.slice(1)
+  const free = args.filter((a) => !a.text.startsWith('-'))
+  const after = (...flags) => args.flatMap((a, i) => (flags.includes(a.text) ? [args[i + 1]] : flags.some((f) => f.startsWith('--') && a.text.startsWith(`${f}=`)) ? [plainWord(a.text.slice(a.text.indexOf('=') + 1))] : [])).filter(Boolean)
+  if (name === 'tee' || name === 'mv') return free
+  if (['cp', 'install', 'rsync', 'ln', 'scp'].includes(name)) return [...free.slice(-1), ...after('-t', '--target-directory')]
+  if (['rm', 'rmdir', 'unlink', 'shred', 'truncate', 'touch', 'chmod', 'chown', 'chgrp', 'chflags', 'xattr', 'setfacl'].includes(name)) return free
+  if (name === 'sed' || name === 'gsed') {
+    if (!args.some((a) => (/^-[A-Za-z]*i/.test(a.text) && !a.text.startsWith('--')) || a.text.startsWith('--in-place'))) return []
+    const files = free.filter((a) => a.text !== '')
+    return args.some((a) => /^(-e|-f|--expression|--file)/.test(a.text)) ? files : files.slice(1)
+  }
+  if ((name === 'perl' || name === 'ruby') && args.some((a) => /^-[A-Za-z]*i/.test(a.text))) return free
+  if (name === 'dd') return args.filter((a) => a.text.startsWith('of=')).map((a) => plainWord(a.text.slice(3)))
+  if (name === 'curl') return after('-o', '--output')
+  if (name === 'wget') return after('-O', '--output-document')
+  if (name === 'git') {
+    const { sub, args: rest } = gitParts(w)
+    if (['rm', 'mv', 'checkout', 'restore'].includes(sub)) return rest.filter((a) => !a.text.startsWith('-'))
+  }
+  return []
+}
+
+/**
+ * Why a loop agent may not run a shell command because of what it writes, or
+ * null: a write into the loop's own files or the keys in the worktree, the
+ * scripts' lock and stop files, the maintainer's checkout, or a settings file
+ * in the home folder. Writes elsewhere (/tmp) pass.
+ */
+export function shellWriteRefusal(command, ctx, config = loopConfig()) {
+  const r = analyse(command)
+  const targets = []
+  for (const cmd of r.cmds) for (const rd of cmd.redirects) if (['>', '>>', '<>'].includes(rd.op)) targets.push(rd.target)
+  for (const run of r.runs) targets.push(...writeTargets(run))
+  for (const text of r.texts) if (text.writes) targets.push(...text.words)
+  for (const word of targets) {
+    if (word.dynamic) continue
+    const t = word.text.replace(/^~(?=\/|$)/, ctx.home ?? '~')
+    if (!t || t.startsWith('/dev/')) continue
+    const abs = resolve(ctx.cwd, t)
+    for (const p of new Set([abs, realish(abs)])) {
+      const shared = within(p, ctx.loopDir)
+      if (shared !== null) {
+        if (CONTROL_FILES.has(shared.split(/[\\/]/)[0])) return `The loop's own scripts keep ${p}; no agent writes it.`
+        continue
+      }
+      const rel = within(p, ctx.worktree)
+      if (rel !== null) {
+        if (protectedPath(rel, config)) return PROTECTED_MESSAGE(rel)
+        continue
+      }
+      if (ctx.mainRoot && within(p, ctx.mainRoot) !== null)
+        return `A loop agent writes only inside the run's worktree, never in the maintainer's checkout (${p}).`
+      const home = within(p, ctx.home)
+      if (home && home.startsWith('.')) return `A loop agent never changes settings in the home folder (${t}).`
+    }
+  }
+  return null
 }
 
 /** True when a process's command line starts a server, a browser or a full build. */

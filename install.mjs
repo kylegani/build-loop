@@ -3,8 +3,8 @@
 //
 //   node install.mjs /path/to/your/repo [--force]
 //
-// Copies the skills, agent types, workflow and scripts, adds the guard hook to
-// the repo's .claude/settings.json, and adds .loop/, .claude/worktrees/ and
+// Copies the skills, agent types, workflow and scripts, adds the guard hook
+// (for Bash and for every write tool) to the repo's .claude/settings.json, and adds .loop/, .claude/worktrees/ and
 // graphify-out/ to its .gitignore. It never overwrites a file that already exists unless
 // --force is given, and lists what it skipped. It writes no settings for the
 // project: open Claude Code in the repo and ask it to set up the build loop.
@@ -57,9 +57,18 @@ const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath
 const GUARD = 'node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs"'
 settings.hooks ??= {}
 settings.hooks.PreToolUse ??= []
-const wired = settings.hooks.PreToolUse.some((entry) => (entry.hooks ?? []).some((h) => h.command === GUARD))
+// The guard reads Bash commands and the paths of every write tool.
+const added = []
+for (const matcher of ['Bash', 'Write|Edit|MultiEdit|NotebookEdit']) {
+  const wired = settings.hooks.PreToolUse.some(
+    (entry) => entry.matcher === matcher && (entry.hooks ?? []).some((h) => h.command === GUARD),
+  )
+  if (wired) continue
+  settings.hooks.PreToolUse.push({ matcher, hooks: [{ type: 'command', command: GUARD }] })
+  added.push(matcher)
+}
+const wired = !added.length
 if (!wired) {
-  settings.hooks.PreToolUse.push({ matcher: 'Bash', hooks: [{ type: 'command', command: GUARD }] })
   mkdirSync(dirname(settingsPath), { recursive: true })
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n')
 }
@@ -75,6 +84,10 @@ if (missing.length)
 console.info(`Copied ${copied.length} files into ${target}.`)
 if (skipped.length)
   console.info(`Skipped ${skipped.length} that already exist (pass --force to overwrite):\n${skipped.map((f) => `  ${f}`).join('\n')}`)
-console.info(wired ? 'The guard hook was already in .claude/settings.json.' : 'Added the guard hook to .claude/settings.json.')
+console.info(
+  wired
+    ? 'The guard hook was already in .claude/settings.json.'
+    : `Added the guard hook to .claude/settings.json for ${added.join(' and ')}.`,
+)
 if (missing.length) console.info(`Added ${missing.join(' and ')} to .gitignore.`)
 console.info('\nNext: open Claude Code in the repo and say "set up the build loop".')

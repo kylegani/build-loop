@@ -10,6 +10,10 @@ hooks:
       hooks:
         - type: command
           command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-builder
+    - matcher: Write|Edit|MultiEdit|NotebookEdit
+      hooks:
+        - type: command
+          command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-builder
     - matcher: Grep|Glob|Bash
       hooks:
         - type: command

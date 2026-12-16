@@ -168,6 +168,18 @@
     "git push[^;&|]*--delete"
   ],
   "forbiddenWhy": "Anything that throws work away or reaches production, a shared database or a release. Setup adds the project's deploy, release and production database commands. The guard reads every command a line runs (after a newline, inside $( ), backticks, sh -c, eval and inline node or python code, behind env, xargs or an absolute path) and matches each pattern from the start of each one. It also refuses, whatever these lists say: pushes to protected branches, refspecs and force or delete pushes; git settings and aliases that hide a command; gh calls that change GitHub or read its token; and any command built while the shell runs.",
+  "writeScopes": {
+    "loop-researcher": ["docs/build-loop/research/"],
+    "loop-runner": [".loop/"],
+    "loop-spec": ["docs/build-loop/"],
+    "loop-retro": ["docs/build-loop/"],
+    "loop-approver": [".loop/", "docs/build-loop/"],
+    "loop-gate": [],
+    "loop-reviewer": []
+  },
+  "writeScopesWhy": "Where each role may write with Write, Edit, MultiEdit or NotebookEdit, as paths in the run's worktree (\".loop/\" is the worktree's .loop/ and the shared one beside .git). A role not listed writes anywhere in the worktree. Whatever the role, no loop agent writes outside the worktree and .loop/, or to scripts/loop/, .claude/, .github/, .git, loop.config.json, a keys file or anything in protectedPaths; the main session is never limited.",
+  "protectedPaths": [],
+  "protectedPathsWhy": "More paths in the worktree no loop agent writes, on top of the loop's own files and the keys.",
   "keyFiles": [],
   "keyFilesWhy": "Names of files that hold keys, as wildcards, on top of .dev.vars, .dev.vars.*, .env, .env.*, *.pem, .git-credentials and .netrc (templates ending .example, .sample or .template are fine). No loop agent names one in a command, reads one through a wildcard, or searches a folder holding one without leaving it out."
 }
