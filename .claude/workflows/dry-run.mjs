@@ -63,6 +63,7 @@ function stubs(behaviour = {}) {
     state.calls.push(opts.label)
     state.prompts[opts.label] = prompt
     state.models[opts.label] = opts.model ?? null
+    state.types = { ...state.types, [opts.label]: opts.agentType ?? null }
     await new Promise((r) => setTimeout(r, 2 + (prompt.length % 5)))
     state.running -= 1
     const l = opts.label
@@ -78,7 +79,6 @@ function stubs(behaviour = {}) {
     }
     if (l === 'control:start') return stdout(behaviour.start ?? START)
     if (l.startsWith('control:state')) {
-      state.types = { ...state.types, [l]: opts.agentType ?? null }
       if (behaviour.stateThrows) throw new Error('subagent completed without calling StructuredOutput')
       return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave) })
     }
@@ -148,7 +148,8 @@ function stubs(behaviour = {}) {
     if (/^fix:r\d+-\d+(-retry)?$/.test(l)) return behaviour.fix ? behaviour.fix(l) : built(l)
     if (l.startsWith('fix')) return { fixed: [], notFixed: [], changedFiles: [] }
     if (l === 'document') return { recorded: [], reportPath: 'r', report: behaviour.reportText ?? 'r' }
-    if (l === 'control:save-report') return stdout({ ok: true, committed: true })
+    if (l === 'control:save-report' || l === 'control:handback-save') return stdout({ ok: true, committed: true })
+    if (l === 'control:handback-comment') return stdout({ ok: true, url: 'https://github.com/x/pull/1' })
     if (l.startsWith('approve')) return behaviour.approve ? behaviour.approve(l) : APPROVED
     if (l === 'retro') return { lessons: [], proposals: [] }
     return null
@@ -190,6 +191,8 @@ const check = (name, ok) => {
 const VERIFY = ['build', 'verify']
 const ALL = ['build', 'verify', 'document', 'approve']
 const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...more } } })
+// A certain hand-back is written by the loop and posted by script, with no approver agent.
+const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['control:handback-save']) || ''
 
 {
   const r = await runLoop({
@@ -515,29 +518,52 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
   check('without GitHub the approver hands back and writes its verdict to the run folder', /Mode: hand-back/.test(r.prompts.approve) && /handback\.md/.test(r.prompts.approve))
 }
 {
-  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { risk: ['money: src/billing/x.ts'] })
+  // With a hand-back certain, the Opus approver still re-read the diff: 4.8M
+  // tokens over Minerva's four passes (review, finding 13).
+  const r = await runLoop(
+    { goal: 'g', stages: ALL, tasks: [task('a')] },
+    { risk: ['money: src/billing/x.ts'], ...withSettings({ useAgentTypes: true }) },
+  )
+  const comment = r.prompts['control:handback-comment'] || ''
   check(
-    'a change that touches a risk path is handed back, never merged',
-    /Mode: hand-back/.test(r.prompts.approve) && /money: src\/billing/.test(r.prompts.approve),
+    'a change that touches a risk path is handed back by script, with no approver agent',
+    /money: src\/billing/.test(handback(r)) &&
+      /run\.mjs save --slug change --name handback\.md --json-file \.loop\/handback\.json --commit --sha256 [0-9a-f]{64}/.test(handback(r)) &&
+      /ship\.mjs comment --slug change --body-file docs\/build-loop\/runs\/change\/handback\.md/.test(comment) &&
+      r.types['control:handback-comment'] === 'loop-approver' &&
+      r.models['control:handback-comment'] === 'haiku' &&
+      r.out.approval.outcome === 'handed-back' &&
+      r.out.approval.concerns.some((c) => /money/.test(c)),
   )
 }
 {
   const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { stuckGate: 'gate:security' })
-  check(
-    'a gate still failing after the fix round is handed back',
-    /Mode: hand-back/.test(r.prompts.approve) && /Gate security fails/.test(r.prompts.approve),
-  )
+  check('a gate still failing after the fix round is handed back by script', /Gate security fails/.test(handback(r)))
 }
 {
   const r = await runLoop(
     { goal: 'g', stages: ALL, tasks: [task('a')] },
     { build: { a: () => built('a', { followUps: [{ file: 'docs/design.md', change: '13px or 14px?', decision: true }] }) } },
   )
-  check('an open decision is handed back', /Mode: hand-back/.test(r.prompts.approve) && /Decision open/.test(r.prompts.approve))
+  check('an open decision is handed back by script', /Decision open/.test(handback(r)))
 }
 {
   const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { ci: 'fail' })
-  check('failing CI is handed back', /Mode: hand-back/.test(r.prompts.approve) && /CI is fail/.test(r.prompts.approve))
+  check('failing CI is handed back by script', /CI is fail/.test(handback(r)))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ALL, tasks: [task('a')] },
+    { risk: ['money: src/billing/x.ts'], ...withSettings({ ci: { provider: 'none' } }) },
+  )
+  check(
+    'without GitHub a certain hand-back is saved to the run folder and nothing is posted',
+    /money/.test(handback(r)) && !r.calls.includes('control:handback-comment'),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, withSettings({ approve: { mode: 'hand-back' } }))
+  check('in hand-back mode with nothing else open, the approver still reads the change', r.calls.includes('approve'))
 }
 {
   const failure = { severity: 'blocker', where: 'src/x.ts', problem: '500 after merge', evidence: 'log', fix: 'f' }
@@ -573,7 +599,7 @@ const withSettings = (more) => ({ start: { ...START, config: { ...SETTINGS, ...m
     { goal: 'g', stages: ALL, tasks: [task('a'), task('b', { dependsOn: ['a'] }), task('c')] },
     { build: { a: () => built('a', { status: 'blocked', notes: '' }) } },
   )
-  check('work left unbuilt is handed back', /Mode: hand-back/.test(r.prompts.approve) && /Not built: a, b/.test(r.prompts.approve))
+  check('work left unbuilt is handed back by script', /Not built: a, b/.test(handback(r)))
 }
 {
   const r = await runLoop(

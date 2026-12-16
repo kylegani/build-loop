@@ -1726,25 +1726,99 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
   if (has('approve') && !stopped && allBuilt && going) {
     phase('Approve')
     const risk = await control(`node scripts/loop/ship.mjs risk --slug ${SLUG} --base ${DIFF_BASE}`, 'risk', 'Approve')
-    const reasons = [
-      ...(MERGE_MODE ? [] : [`This project's approver never merges (approve.mode is "${(CONFIG.approve && CONFIG.approve.mode) || 'hand-back'}"${GITHUB ? '' : ', and CI is off'}).`]),
-      ...(risk.runnerFailed ? [`The risk check didn't run: ${risk.reason}`] : risk.reasons || []),
+    // Reasons that make the hand-back certain. The approver may add a reason
+    // but never remove one, so with any of these it can only hand back, and
+    // re-reading the diff to say so cost 4.8M tokens over Minerva's four passes.
+    const certain = [
+      ...(risk.runnerFailed ? [] : risk.reasons || []),
       ...(result.checks && !result.checks.ok ? [`Checks still fail: ${result.checks.failures.map((f) => f.check).join(', ')}`] : []),
       ...(!ciPassed(result.ci) ? [`CI is ${result.ci ? result.ci.state : 'not run'}${result.ci && result.ci.reason ? `: ${result.ci.reason}` : ''}`] : []),
+      ...(result.verifyStopped ? ['No gate ran: Verify stopped before the gates.'] : []),
       ...result.gates.filter(failed).map((g) => `Gate ${g.gate} fails: ${g.summary}`),
       ...result.decisions.map((d) => `Decision open: ${d}`),
       ...(leftOut.length ? [`Not built: ${leftOut.map((t) => t.id).join(', ')}`] : []),
     ]
+    const reasons = [
+      ...(MERGE_MODE ? [] : [`This project's approver never merges (approve.mode is "${(CONFIG.approve && CONFIG.approve.mode) || 'hand-back'}"${GITHUB ? '' : ', and CI is off'}).`]),
+      ...(risk.runnerFailed ? [`The risk check didn't run: ${risk.reason}`] : []),
+      ...certain,
+    ]
     const deployed = acceptance.filter((a) => a.includes('[deployed]'))
+    // A certain hand-back is written here and posted by script. Only the
+    // approver may comment on the pull request, so that one command is relayed
+    // by the runner's model under the approver's agent type.
+    const handBack = async () => {
+      const passing = result.gates.filter((g) => g.pass).map((g) => g.gate)
+      const tested = [
+        ...(result.checks ? [`Checks: ${result.checks.ok ? 'pass' : `fail (${result.checks.failures.map((f) => f.check).join(', ')})`}`] : []),
+        ...(result.ci ? [`CI: ${result.ci.state}${result.ci.prUrl ? ` (${result.ci.prUrl})` : ''}`] : []),
+        ...(passing.length ? [`Gates passing: ${passing.join(', ')}`] : []),
+      ]
+      const notTested = [
+        ...(result.gates.length ? [] : ['No review gate ran.']),
+        ...deployed.map((a) => `${a} (nothing was merged or deployed)`),
+      ]
+      const open = result.gates
+        .filter(failed)
+        .flatMap((g) => [
+          ...g.findings.filter(serious).map((f) => `- [${f.severity}, ${g.gate}] ${f.where}: ${f.problem} (${f.evidence})`),
+          ...g.uncovered.map((u) => `- [untested, ${g.gate}] ${u}`),
+        ])
+      const text = [
+        `# Handed back to ${OWNER}`,
+        '',
+        `The build loop did not merge this change. ${reasons.length === 1 ? 'This reason sends' : 'These reasons send'} it back:`,
+        ...reasons.map((r) => `- ${r}`),
+        '',
+        '## What was tested',
+        ...(tested.length ? tested.map((t) => `- ${t}`) : ['- Nothing ran.']),
+        ...(notTested.length ? ['', '## What was not tested', ...notTested.map((t) => `- ${t}`)] : []),
+        ...(open.length ? ['', '## Open findings', ...open] : []),
+        ...(result.minor.length ? ['', '## Minor findings (no fixer was sent)', ...result.minor.map((m) => `- ${m}`)] : []),
+        '',
+        'The loop wrote this hand-back itself, with no approver: an approver may add a reason to hand back but never remove one, so it could not change the outcome.',
+      ].join('\n')
+      const saved = await control(
+        `node scripts/loop/run.mjs save --slug ${SLUG} --name handback.md --json-file .loop/handback.json --commit`,
+        'handback-save',
+        'Approve',
+        2,
+        { path: '.loop/handback.json', json: JSON.stringify({ text }) },
+      )
+      if (!saved.ok) log(`The hand-back wasn't saved: ${saved.reason || 'the save command failed'}`)
+      let posted = null
+      if (GITHUB && saved.ok) {
+        posted = await control(
+          `node scripts/loop/ship.mjs comment --slug ${SLUG} --body-file ${RUN_DIR}/handback.md`,
+          'handback-comment',
+          'Approve',
+          2,
+          null,
+          { agentType: 'loop-approver' },
+        )
+        if (!posted.ok) log(`The hand-back wasn't posted on the pull request: ${posted.reason || posted.error || 'no reason given'}`)
+      }
+      return {
+        outcome: 'handed-back',
+        prUrl: (posted && posted.url) || (result.ci && result.ci.prUrl) || '',
+        failures: [],
+        tested,
+        notTested,
+        concerns: reasons,
+        by: 'script',
+      }
+    }
     const approvePrompt = (mode, extra) => `Use the merge-approve skill. Mode: ${mode}. ${GITHUB ? `Pull request: ${(result.ci && result.ci.prUrl) || `the open pull request from ${BRANCH} into ${BASE}`}.` : `There is no pull request: write your verdict as {"text": "..."} to .loop/handback.json, then run \`node scripts/loop/run.mjs save --slug ${SLUG} --name handback.md --json-file .loop/handback.json --commit\`.`}
 ${mode === 'hand-back' ? `Don't merge. These reasons send the change back to ${OWNER}, and you may add to them but never remove one:\n${reasons.map((r) => `- ${r}`).join('\n')}\nThen write the hand-back.` : ''}${mode === 'merge' ? `Every check and gate passed and the risk check found nothing that needs ${OWNER}. Read the diff once yourself: if you find a reason to hand back that the checks missed (access, money, existing data, a breaking API change, something people would notice that nobody decided), hand back instead and say why.` : ''}
 Acceptance statements to prove on the deployed site:\n${deployed.map((a) => `- ${a}`).join('\n') || `- none tagged [deployed]${CONFIG.approve && CONFIG.approve.smoke ? ': run the smoke command' : ''}`}
 Screens the run changed: ${uiTasks.map((t) => (t.routes || []).join(', ') || t.title).join('; ') || 'none'}${extra || ''}`
-    approval = await run('approver', approvePrompt(reasons.length ? 'hand-back' : 'merge'), {
-      label: 'approve',
-      phase: 'Approve',
-      schema: APPROVE,
-    })
+    approval = certain.length
+      ? await handBack()
+      : await run('approver', approvePrompt(reasons.length ? 'hand-back' : 'merge'), {
+          label: 'approve',
+          phase: 'Approve',
+          schema: APPROVE,
+        })
     if (approval && approval.outcome === 'failed-after-merge' && approval.failures.length) {
       // One fix round after the merge, then merge again and retest; a second
       // failure reverts the merge so the base branch is never left broken.
