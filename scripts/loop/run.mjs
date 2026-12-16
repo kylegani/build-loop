@@ -23,7 +23,8 @@
 //                                          and remove it. --sha256 refuses a file whose
 //                                          text isn't what the workflow wrote.
 //                                          gates (each gate's verdict and commit) merge by
-//                                          gate. Prints { ok, path, committed, stopped } or
+//                                          gate. Prints { ok, path, committed, stopped,
+//                                          context } (context: what the run has read) or
 //                                          { ok: false, reason }
 //   save      --slug s --name report.md    write stdin to a file in the run folder; or
 //             --json-file .loop/x.json     take {"text"} from a file in .loop/; --commit
@@ -148,19 +149,21 @@ function commitRunFile(path, slug, name) {
   return { committed: true }
 }
 
-if (command === 'usage') {
+/** What the running run has read so far, from its transcripts; 0 when they can't be read. */
+function spentSoFar() {
   try {
-    out(
-      JSON.parse(
-        execFileSync('node', [join(ROOT, 'scripts/loop/cost.mjs'), '--latest', '--peek'], {
-          encoding: 'utf8',
-        }),
-      ),
+    return JSON.parse(
+      execFileSync('node', [join(ROOT, 'scripts/loop/cost.mjs'), '--latest', '--peek'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
     )
   } catch (error) {
-    out({ context: 0, error: String(error.message).slice(0, 200) })
+    return { context: 0, error: String(error.message).slice(0, 200) }
   }
 }
+
+if (command === 'usage') out(spentSoFar())
 
 if (command === 'worktree') {
   const config = loopConfig()
@@ -363,7 +366,10 @@ if (command === 'state') {
   const commit = commitRunFile(path, slug, 'state')
   if (commit.reason)
     out({ ok: false, path: relative(ROOT, path), reason: `state.json was written but not committed: ${commit.reason}` })
-  out({ ok: true, path: relative(ROOT, path), committed: commit.committed, stopped: existsSync(STOP_FILE) })
+  // The spend so far comes back with every save, so the loop checks its budget
+  // after a wave without a separate usage call.
+  const { context = 0 } = spentSoFar()
+  out({ ok: true, path: relative(ROOT, path), committed: commit.committed, stopped: existsSync(STOP_FILE), context })
 }
 
 if (command === 'save') {

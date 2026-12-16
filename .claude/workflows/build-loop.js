@@ -381,11 +381,6 @@ const SPEC = {
   },
   required: ['specPath', 'decisions', 'tasks'],
 }
-const TASK_LIST = {
-  type: 'object',
-  properties: { tasks: { type: 'array', items: TASK } },
-  required: ['tasks'],
-}
 // A fix task is a task that also names the findings it fixes, by id.
 const FIX_PLAN = {
   type: 'object',
@@ -802,6 +797,9 @@ try {
     }
   }
 
+  // A run that stops before the build hands back the whole task graph, with
+  // the research decisions it found, for the lead to pass as args.tasks next.
+  if (!has('build') && tasks.length) result.taskGraph = tasks
   if (result.waitingOnOwner)
     log(
       `Stopped after research: ${result.decisions.length} decision${result.decisions.length === 1 ? '' : 's'} for ${OWNER} before anything builds. Answer them in args.decisions and run again with the same slug.`,
@@ -835,7 +833,10 @@ try {
           ]),
         ),
         followUps: openFollowUps,
-        pendingTasks: tasks.filter((t) => !done.has(t.id)),
+        // Only the follow-up tasks this run made: the planned tasks' briefs are
+        // in tasks.json already, and the runner wrote them all out again with
+        // every save.
+        pendingTasks: tasks.filter((t) => !done.has(t.id) && (t.followUp || t.id.startsWith('follow-'))),
       },
       `state-${wave}`,
     )
@@ -843,6 +844,7 @@ try {
       stopped = true
       log('The run was stopped (.loop/stop). Winding down.')
     }
+    return r
   }
 
   const fill = (command, files) => command.replace('{files}', files.map(shq).join(' '))
@@ -993,6 +995,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
       const files = [...new Set(items.map((f) => f.file.split(/[ ,(]/)[0]))]
       return {
         id: `follow-${followCount}`,
+        followUp: true,
         title: `Follow-ups in ${files.join(', ')}`,
         brief: `Make these changes other builders needed:\n${items.map((f) => `- ${f.file}: ${f.change} (from ${f.from})`).join('\n')}`,
         files,
@@ -1013,27 +1016,15 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         tasks.push(t)
         ids.add(t.id)
       }
-    // A run split as spec and research, then the rest, used to lose its task
-    // graph: the preflight relays the pending list only while it is short. The
-    // spec stage writes tasks.json, and an agent reads it back into the task
-    // schema here. It loads whenever this run has no spec stage and no tasks
-    // were passed, because the state's pending list can be partial.
-    if (!A.tasks && !has('spec')) {
-      const saved = await run(
-        'integrator',
-        `Read ${TASKS_PATH}, the task graph the spec stage saved. Return its tasks exactly as written: every task, every field, word for word, nothing added, removed or summarised. Change no file. If the file doesn't exist or isn't JSON, return an empty list.`,
-        { label: 'load-tasks', phase: 'Build', schema: TASK_LIST, effort: 'low' },
-      ).catch(() => null)
-      // Tasks done in an earlier run stay in the list: the loop below marks
-      // them done, so they aren't rebuilt and Verify still checks them. A run
-      // whose tasks were all done used to stop here with nothing to build.
-      for (const t of (saved && saved.tasks) || [])
-        if (!ids.has(t.id)) {
-          tasks.push(t)
-          ids.add(t.id)
-        }
-      if (saved && saved.tasks && saved.tasks.length) log(`Loaded ${saved.tasks.length} tasks from ${TASKS_PATH}`)
-    }
+    // A run with no spec stage builds the task graph the lead passes as
+    // args.tasks: the array in tasks.json, or taskGraph from the run that
+    // stopped before the build (which also names the research decisions). An
+    // agent used to copy tasks.json back word for word: about 35k tokens
+    // written and 77 seconds (Minerva, first slice).
+    if (!A.tasks && !has('spec'))
+      throw new Error(
+        `No task graph for ${SLUG}: a run without the spec stage builds args.tasks. Pass the array in ${TASKS_PATH} (or taskGraph from the run that wrote it) as args.tasks; tasks done in earlier runs are skipped.`,
+      )
     const missing = (pre.pendingTaskIds || []).filter((id) => !ids.has(id) && !DONE_BEFORE.has(id))
     if (missing.length)
       log(
@@ -1041,7 +1032,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
       )
     if (!tasks.length)
       throw new Error(
-        `Nothing to build for ${SLUG}: no tasks were passed, the state holds none pending, ${TASKS_PATH} has none, and the spec stage is off. Pass tasks, or run the spec or audit stage first.`,
+        `Nothing to build for ${SLUG}: the task graph is empty and the state holds no follow-ups. Pass tasks, or run the spec or audit stage first.`,
       )
     openFollowUps.push(...(pre.openFollowUps || []))
     followCount = tasks.filter((t) => t.id.startsWith('follow-')).length
@@ -1056,8 +1047,10 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
     let allowance = Infinity
     let wave = 0
     const remaining = () => tasks.filter((t) => !done.has(t.id) && !blocked.has(t.id))
-    const overBudget = async () => {
-      const spent = await control('node scripts/loop/run.mjs usage', 'usage')
+    // The spend comes back with each state save, so there is no separate
+    // usage call after each wave.
+    const overBudget = (saved) => {
+      const spent = saved || {}
       if (A.allowOverBudget || !(spent.context > CONFIG.budgetTokens)) return false
       log(
         `Build paused: the run has read ${Math.round(spent.context / 1e6)}M tokens against a ${Math.round(CONFIG.budgetTokens / 1e6)}M budget.`,
@@ -1183,8 +1176,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       const follows = followUpTasks()
       tasks.push(...follows)
       for (const f of follows) ids.add(f.id)
-      await record(`owners-${pass + 1}`)
-      if (await overBudget()) allowance = 0
+      if (overBudget(await record(`owners-${pass + 1}`))) allowance = 0
     }
 
     // --- The waves flow ------------------------------------------------------
@@ -1253,8 +1245,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         { label: `integrate:wave-${wave}`, phase: 'Integrate', schema: GATE },
       )
       if (integration && !integration.pass) log(`Checks after wave ${wave} still failing: ${integration.summary}`)
-      await record(wave)
-      if (await overBudget()) allowance = 0
+      if (overBudget(await record(wave))) allowance = 0
     }
     if (blocked.size) log(`Blocked tasks: ${[...blocked].map((id) => `${id} (${blockedWhy[id] || 'no reason recorded'})`).join('; ')}`)
     if (remaining().length && allowance <= 0)

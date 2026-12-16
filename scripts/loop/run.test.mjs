@@ -31,6 +31,13 @@ describe('run.mjs state', () => {
     assert.equal(existsSync(join(r.root, '.loop/state-1.json')), false)
   })
 
+  it('returns what the run has read so far, so the loop needs no separate usage call', () => {
+    const r = repo()
+    const result = r.run('run.mjs', ['state', '--slug', 's', '--json', '{"tasks":{"a":{"status":"done"}}}'])
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    assert.equal(typeof result.json.context, 'number')
+  })
+
   it('commits only state.json, leaving other changes alone', () => {
     const r = repo()
     r.write('notes.txt', 'work in progress')

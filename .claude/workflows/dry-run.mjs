@@ -84,7 +84,7 @@ function stubs(behaviour = {}) {
     if (l === 'control:start') return stdout(behaviour.start ?? START)
     if (l.startsWith('control:state')) {
       if (behaviour.stateThrows) throw new Error('subagent completed without calling StructuredOutput')
-      return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave) })
+      return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave), context: behaviour.spent ?? 0 })
     }
     if (l === 'control:finish') return stdout({ ok: true, killed: [] })
     if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
@@ -131,7 +131,6 @@ function stubs(behaviour = {}) {
     }
     if (l.startsWith('review:')) return { gate: 'review', pass: !behaviour.reviewFinds, summary: 's', findings: behaviour.reviewFinds ? [finding] : [] }
     if (l === 'spec' && behaviour.spec) return behaviour.spec(prompt)
-    if (l === 'load-tasks') return { tasks: behaviour.savedTasks ?? [] }
     if (l.startsWith('build:')) {
       const id = l.slice(6).replace(/-retry$/, '')
       const custom = behaviour.build?.[id]
@@ -752,20 +751,57 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
 
 // --- Resume, verification scope, fixers ---------------------------------------------
 {
-  const r = await runLoop({ goal: 'g', stages: ['build'] }, { savedTasks: [task('a'), task('b', { dependsOn: ['a'] })] })
+  // load-tasks had Sonnet copy tasks.json back word for word: about 35k tokens
+  // written and 77 seconds (review, finding 11). The lead passes the graph instead.
+  const r = await runLoop({ goal: 'g', stages: ['build'] })
   check(
-    'a run without the spec stage builds the task graph the spec saved',
-    r.calls.includes('load-tasks') && r.calls.includes('build:a') && r.calls.includes('build:b'),
+    'a build with no spec stage and no tasks stops before any agent, asking for tasks.json as args.tasks',
+    Boolean(r.error) && /tasks\.json/.test(r.error.message) && /args\.tasks/.test(r.error.message) &&
+      !r.calls.some((c) => c === 'load-tasks' || c.startsWith('build:')) && r.calls.includes('control:finish'),
+  )
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build', ...VERIFY], tasks: [task('a'), task('b')] }, { start: { ...START, done: ['a', 'b'] } })
+  check(
+    'a rerun whose tasks were all done goes on to verify instead of stopping with nothing to build',
+    !r.error && !r.calls.includes('load-tasks') && !r.calls.includes('build:a') && r.calls.some((c) => c.startsWith('gate:')),
+  )
+}
+{
+  const spec = () => ({
+    specPath: 's',
+    decisions: [],
+    tasks: [task('a', { readiness: 'x'.repeat(50), research: [{ kind: 'convention', question: 'q' }] })],
+  })
+  const r = await runLoop({ goal: 'g', stages: ['spec', 'research'] }, { spec })
+  const graph = (r.out && r.out.taskGraph) || []
+  check(
+    'a run that stops before the build returns the task graph with its research decisions, for the next part',
+    graph.length === 1 && graph[0].id === 'a' && (graph[0].researchDocs || []).filter(Boolean).length === 1,
   )
 }
 {
   const r = await runLoop(
-    { goal: 'g', stages: ['build', ...VERIFY] },
-    { savedTasks: [task('a'), task('b')], start: { ...START, done: ['a', 'b'] } },
+    { goal: 'g', stages: ['build'], tasks: [task('a'), task('b', { brief: 'the long brief of b', dependsOn: ['a'] })] },
+    { build: { a: () => built('a', { followUps: [{ file: 'lib/other.ts', change: 'rename x' }] }) } },
+  )
+  const p = r.prompts['control:state-1'] || ''
+  const json = JSON.parse(p.slice(p.indexOf('The JSON:\n') + 'The JSON:\n'.length) || '{}')
+  check(
+    'the state save after a wave carries task statuses and new follow-up tasks, not the planned briefs',
+    json.tasks && json.tasks.b && json.tasks.b.status === 'pending' &&
+      !p.includes('the long brief of b') &&
+      (json.pendingTasks || []).map((t) => t.id).join() === 'follow-1',
+  )
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a'), task('b'), task('c', { dependsOn: ['a'] })] },
+    { spent: 99e6, ...withSettings({ budgetTokens: 40e6 }) },
   )
   check(
-    'a rerun whose saved tasks were all done goes on to verify instead of stopping with nothing to build',
-    !r.error && r.calls.includes('load-tasks') && !r.calls.includes('build:a') && r.calls.some((c) => c.startsWith('gate:')),
+    'the build reads its spend from the state save, with no separate usage call after each wave',
+    !r.calls.includes('control:usage') && r.calls.includes('control:state-1') && !r.calls.includes('build:c'),
   )
 }
 {
@@ -873,8 +909,8 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
   const r = await runLoop({
     goal: 'g',
     stages: ['build'],
-    tasks: [task('a'), task('b', { dependsOn: ['a'], brief: "I couldn't place 4, so they go under Other spending" })],
-  })
+    tasks: [task('a'), task('b', { dependsOn: ['a'] })],
+  }, { build: { a: () => built('a', { followUps: [{ file: 'lib/other.ts', change: "I couldn't place 4, so they go under Other spending" }] }) } })
   const p = r.prompts['control:state-1'] || ''
   const command = p.split('\n').find((l) => l.startsWith('node scripts/loop/run.mjs state')) || ''
   check(
@@ -1281,7 +1317,10 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
 }
 {
   const brief = 'Café prices in ¥ and 🎉, "quoted" and \\ a backslash'
-  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a'), task('b', { brief, dependsOn: ['a'] })] })
+  const r = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a'), task('b', { dependsOn: ['a'] })] },
+    { build: { a: () => built('a', { followUps: [{ file: 'lib/other.ts', change: brief }] }) } },
+  )
   const p = r.prompts['control:state-1'] || ''
   const json = p.slice(p.indexOf('The JSON:\n') + 'The JSON:\n'.length)
   const hex = createHash('sha256').update(json, 'utf8').digest('hex')
