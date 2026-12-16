@@ -6,29 +6,37 @@
 //   - once a run is stopped (.loop/stop exists), every subagent's next
 //     command is refused, so agents wind down instead of retrying;
 //   - no subagent polls with a sleep loop;
-//   - no loop agent touches a protected branch or runs anything on the
-//     forbidden list;
+//   - no loop agent touches a protected branch, reads the keys file, changes
+//     GitHub through gh, or runs anything on the forbidden list;
 //   - only owners, gates, integrators, fixers, the approver and the runner
 //     (which runs the loop's own check scripts) start heavy processes
 //     (servers, browsers, builds, test runs);
 //   - only the approver pushes, merges, reverts or comments;
 //   - only owners, integrators, fixers and the approver commit.
 //
+// Commands are read the way the shell reads them (lib/shell.mjs): every
+// command on the line counts, including those after a newline, inside $( ),
+// backticks, ( ), { }, sh -c, eval and inline node or python code, with
+// wrappers such as env, xargs and timeout taken off. This is a tripwire for
+// agents that drift, not a sandbox: a script an agent writes and runs is out
+// of its sight, so the operating system sandbox, a token scoped to one repo
+// and branch protection on GitHub hold the hard lines.
+//
 // The main session (no agent_id) is never blocked: the person and the lead
 // stay in control. Exit 2 with a message is how a hook refuses a tool call.
 //
 //   node scripts/loop/guard.mjs [role]    role from an agent file, else from agent_type
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   LOOP_DIR,
   STOP_FILE,
-  invokesForbidden,
+  forbiddenReason,
+  invokesCommit,
   invokesHeavy,
-  invokesOutward,
   loopConfig,
-  segments,
-  bare,
+  outwardRuns,
 } from './lib/loop-config.mjs'
 
 const HEAVY_ROLES = new Set([
@@ -79,10 +87,12 @@ if (/\b(until|while)\b[\s\S]*\bdo\b[\s\S]*\bsleep\b/.test(command))
 if (!loopRole) process.exit(0)
 const config = loopConfig()
 const name = role.slice(5)
+const ctx = { cwd: call.cwd ?? process.cwd(), home: homedir() }
 
-if (invokesForbidden(command, config))
+const forbidden = forbiddenReason(command, config, ctx)
+if (forbidden)
   refuse(
-    'No agent in the build loop runs this: it touches a protected branch, production, a shared database or a release, or it throws work away. Say in your result what you needed it for, and the lead will decide.',
+    `No agent in the build loop runs this: ${forbidden}. The loop never touches a protected branch, production, a shared database, a release or the keys, and never throws work away. To search the repo, use rg (it skips hidden and ignored files) or leave each keys file out with --exclude. Say in your result what you needed it for, and the lead will decide.`,
   )
 
 if (!HEAVY_ROLES.has(role) && invokesHeavy(command, config))
@@ -91,22 +101,13 @@ if (!HEAVY_ROLES.has(role) && invokesHeavy(command, config))
   )
 
 // A role's own outward commands (roleCommands) pass; every other outward
-// segment of the same command line is still refused.
-const own = (config.roleCommands[role] ?? []).map(bare)
-const outward = segments(command).filter(
-  (segment) =>
-    invokesOutward(segment, config) &&
-    !own.some((p) => segment === p || segment.startsWith(`${p} `)),
-)
-if (role !== 'loop-approver' && outward.length)
+// command of the same line is still refused.
+if (role !== 'loop-approver' && outwardRuns(command, config, config.roleCommands[role] ?? []).length)
   refuse(
     `Only the approver pushes, merges, reverts or comments on the pull request. A ${name} leaves that to it: say in your result what you needed.`,
   )
 
-if (
-  !COMMIT_ROLES.has(role) &&
-  segments(command).some((segment) => /^git\s+commit\b/.test(segment))
-)
+if (!COMMIT_ROLES.has(role) && invokesCommit(command))
   refuse(`A ${name} doesn't commit: the integrator commits each wave once the checks pass.`)
 
 process.exit(0)

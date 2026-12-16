@@ -167,5 +167,7 @@
     "git push[^;&|]*\\s-f\\b",
     "git push[^;&|]*--delete"
   ],
-  "forbiddenWhy": "Anything that throws work away or reaches production, a shared database or a release. Setup adds the project's deploy, release and production database commands. Pushes to protected branches are refused from protectedBranches."
+  "forbiddenWhy": "Anything that throws work away or reaches production, a shared database or a release. Setup adds the project's deploy, release and production database commands. The guard reads every command a line runs (after a newline, inside $( ), backticks, sh -c, eval and inline node or python code, behind env, xargs or an absolute path) and matches each pattern from the start of each one. It also refuses, whatever these lists say: pushes to protected branches, refspecs and force or delete pushes; git settings and aliases that hide a command; gh calls that change GitHub or read its token; and any command built while the shell runs.",
+  "keyFiles": [],
+  "keyFilesWhy": "Names of files that hold keys, as wildcards, on top of .dev.vars, .dev.vars.*, .env, .env.*, *.pem, .git-credentials and .netrc (templates ending .example, .sample or .template are fine). No loop agent names one in a command, reads one through a wildcard, or searches a folder holding one without leaving it out."
 }
