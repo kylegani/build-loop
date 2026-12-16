@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
+import { loopFileHash, MANIFEST } from './lib/loop-config.mjs'
 import { makeRepo } from './lib/test-repo.mjs'
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex')
@@ -189,5 +190,49 @@ describe('run.mjs proposals --close', () => {
     const result = r.run('run.mjs', ['proposals', '--close', 'p7', '--by', 'x'])
     assert.equal(result.json?.ok, false)
     assert.match(result.json.reason, /p7/)
+  })
+})
+
+// One copy of the loop: install.mjs records a hash per file, and a run refuses
+// a copy that was changed by hand (review, finding 10: three copies differed
+// by up to 129 lines, all saying version 2.0).
+describe('run.mjs start and the install manifest', () => {
+  const install = (r, files) => {
+    const hashes = Object.fromEntries(files.map((f) => [f, existsSync(join(r.root, f)) ? loopFileHash(r.root, f) : sha256(f)]))
+    r.write(MANIFEST, JSON.stringify({ source: { commit: 'abc1234def' }, files: hashes }))
+    r.commit('install the loop')
+  }
+
+  it('refuses a copy whose loop files differ from the manifest or are missing, naming them', () => {
+    const r = repo()
+    install(r, ['scripts/loop/run.mjs', 'scripts/loop/checks.mjs', 'scripts/loop/gone.mjs'])
+    r.write('scripts/loop/checks.mjs', `${readFileSync(join(r.root, 'scripts/loop/checks.mjs'), 'utf8')}\n// a local patch\n`)
+    r.commit('patch checks')
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const result = startRun(r)
+    assert.equal(result.json?.ok, false, result.stdout + result.stderr)
+    assert.match(result.json.reason, /scripts\/loop\/checks\.mjs/)
+    assert.match(result.json.reason, /Missing: scripts\/loop\/gone\.mjs/)
+    assert.match(result.json.reason, /abc1234/)
+    assert.match(result.json.reason, /install\.mjs .*--force/)
+    assert.match(result.json.reason, /install\.mjs --sync/)
+    assert.equal(existsSync(join(r.root, '.loop/run.lock')), false)
+  })
+
+  it('runs when every loop file matches the manifest', () => {
+    const r = repo()
+    install(r, ['scripts/loop/run.mjs', 'scripts/loop/checks.mjs'])
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const result = startRun(r)
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    assert.deepEqual(result.json.warnings.filter((w) => /manifest/.test(w)), [])
+  })
+
+  it('warns, and still runs, when the copy has no manifest', () => {
+    const r = repo()
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const result = startRun(r)
+    assert.equal(result.json?.ok, true, result.stdout + result.stderr)
+    assert.ok(result.json.warnings.some((w) => /no \.claude\/build-loop\.manifest\.json/.test(w)), JSON.stringify(result.json.warnings))
   })
 })

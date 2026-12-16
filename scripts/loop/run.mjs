@@ -18,7 +18,8 @@
 //             this slug finished, the newest lessons not marked done, and
 //             estimate the cost. Returns the open retro proposals, and a
 //             warning for each problem a proposal names that came back in
-//             another run
+//             another run. Refuses a copy of the loop whose files differ
+//             from what install.mjs recorded, or are missing
 //   heartbeat --run r                      keep the lock fresh
 //   state     --slug s --json '{...}'      record task results (merged) and commit
 //             --json-file .loop/x.json     state.json alone, so the worktree is clean for
@@ -52,6 +53,7 @@ import {
   LOOP_DIR,
   LOOP_DOCS,
   MAIN_ROOT,
+  MANIFEST,
   ROOT,
   RUNS_DIR,
   RUN_LOCK,
@@ -60,6 +62,7 @@ import {
   alive,
   isHeavy,
   loopConfig,
+  manifestDrift,
 } from './lib/loop-config.mjs'
 import { DEFAULT_PORTS, pickPort, recordedPort, screensWithPort, withPort } from './lib/port.mjs'
 import {
@@ -271,6 +274,21 @@ if (command === 'start') {
       })
     }
   }
+  // One copy of the loop: it changes only in its own repo. A copy edited by
+  // hand runs differently from every other one with nothing to show it
+  // (review, finding 10). A copy installed before the manifest existed gets a
+  // warning until it is installed again.
+  const warnings = []
+  const drift = manifestDrift(ROOT)
+  if (!drift)
+    warnings.push(
+      `This copy of the loop has no ${MANIFEST}, so nothing shows whether its files were changed by hand. Install it again from the build loop's repo (node install.mjs <this repo> --force) to record one.`,
+    )
+  else if (drift.changed.length || drift.missing.length)
+    out({
+      ok: false,
+      reason: `This copy of the loop differs from the build loop${drift.commit ? ` at ${drift.commit.slice(0, 12)}` : ''}.${drift.changed.length ? ` Changed: ${drift.changed.join(', ')}.` : ''}${drift.missing.length ? ` Missing: ${drift.missing.join(', ')}.` : ''} The loop changes only in its own repo, so every copy stays the same. Install it again from there (node install.mjs <this repo> --force), or send this change back first: from the build loop's repo run node install.mjs --sync <this repo>, review the diff and open a pull request there.`,
+    })
   const slug = opt('slug')
   const run = opt('run')
   const config = loopConfig()
@@ -338,7 +356,7 @@ if (command === 'start') {
     graph: config.graph !== false && hasGraph(ROOT),
     lessons: lessons(),
     openProposals: openProposals(proposals),
-    warnings: repeatWarnings(proposals),
+    warnings: [...warnings, ...repeatWarnings(proposals)],
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
   })
 }
