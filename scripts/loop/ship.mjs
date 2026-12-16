@@ -4,7 +4,10 @@
 // 10-minute timeout; the workflow calls again while the answer is "pending".
 // Needs the gh CLI, signed in, for everything but `risk`.
 //
-//   pr       --slug s [--title t]   push the run's branch and open (or reuse) its pull request
+//   pr       --slug s [--title t]   push the run's branch and open (or reuse) its pull request.
+//                                   { ok: true, pushed: true, url, number, sha }, or
+//                                   { ok: false, stage, reason, pushed } where stage is
+//                                   "setup", "dirty", "push" or "pull-request"
 //   ci       --slug s               the pull request's checks: pending, pass or fail
 //   matrix   --projects '["a"]'     which of these test suites CI never runs (ci.planCommand, else ci.workflowFile)
 //   risk     --slug s [--base ref]  reasons the change must go to the owner, from the diff alone
@@ -27,7 +30,10 @@ const out = (value) => {
   console.info(JSON.stringify(value, null, 2))
   process.exit(0)
 }
-const fail = (reason) => out({ ok: false, reason })
+const fail = (reason, extra = {}) => out({ ok: false, ...extra, reason })
+// Every command answers in JSON, even when gh or git throws: a stack trace
+// left the workflow guessing whether the branch was pushed.
+process.on('uncaughtException', (error) => fail(String(error?.message ?? error).slice(0, 500)))
 const config = loopConfig()
 const BASE = config.baseBranch
 const WAIT_MS = 9 * 60 * 1000
@@ -49,7 +55,7 @@ const CONVENTIONAL = /^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|re
 const SIGNATURE = 'Opened by the build loop.'
 
 if (command !== 'risk' && sh('gh', ['--version']).status !== 0)
-  fail('The gh CLI is not installed or not on the PATH.')
+  fail('The gh CLI is not installed or not on the PATH.', command === 'pr' ? { stage: 'setup', pushed: false } : {})
 
 function openPr() {
   return json('gh', [
@@ -59,13 +65,25 @@ function openPr() {
 }
 
 if (command === 'pr') {
-  if (!slug) fail('Pass --slug.')
+  if (!slug) fail('Pass --slug.', { stage: 'setup', pushed: false })
   const head = sh('git', ['rev-parse', '--abbrev-ref', 'HEAD']).stdout
-  if (head !== branch) fail(`This checkout is on ${head}, not ${branch}.`)
+  if (head !== branch) fail(`This checkout is on ${head}, not ${branch}.`, { stage: 'setup', pushed: false })
   const dirty = sh('git', ['status', '--porcelain']).stdout
-  if (dirty) fail(`The worktree has uncommitted changes; the integrator commits before a push:\n${dirty.slice(0, 500)}`)
+  if (dirty)
+    fail(`The worktree has uncommitted changes, so nothing was pushed; commit them first:\n${dirty.slice(0, 500)}`, {
+      stage: 'dirty',
+      pushed: false,
+    })
   const push = sh('git', ['push', '--set-upstream', 'origin', branch])
-  if (push.status !== 0) fail(`git push failed: ${push.stderr.slice(0, 400)}`)
+  if (push.status !== 0) fail(`git push was refused, so CI can't run: ${push.stderr.slice(0, 400)}`, { stage: 'push', pushed: false })
+  // From here the branch is pushed; anything that fails is about the pull request.
+  process.removeAllListeners('uncaughtException')
+  process.on('uncaughtException', (error) =>
+    fail(`The branch was pushed, but the pull request failed: ${String(error?.message ?? error).slice(0, 400)}`, {
+      stage: 'pull-request',
+      pushed: true,
+    }),
+  )
   let pr = openPr()
   if (!pr) {
     const wanted = opt('title')
@@ -77,10 +95,11 @@ if (command === 'pr') {
           : `Build loop: ${slug}`
     const body = `${SIGNATURE} The run report is docs/build-loop/runs/${slug}/report.md on this branch.\n\n<!-- build-loop:${slug} -->`
     const created = sh('gh', ['pr', 'create', '--base', BASE, '--head', branch, '--title', title, '--body', body])
-    if (created.status !== 0) fail(`gh pr create failed: ${created.stderr.slice(0, 400)}`)
+    if (created.status !== 0) fail(`gh pr create failed: ${created.stderr.slice(0, 400)}`, { stage: 'pull-request', pushed: true })
     pr = openPr()
+    if (!pr) fail('gh pr create succeeded, but gh pr list finds no open pull request.', { stage: 'pull-request', pushed: true })
   }
-  out({ ok: true, url: pr.url, number: pr.number, sha: pr.headRefOid })
+  out({ ok: true, pushed: true, url: pr.url, number: pr.number, sha: pr.headRefOid })
 }
 
 if (command === 'ci') {

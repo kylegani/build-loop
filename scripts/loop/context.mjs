@@ -15,10 +15,18 @@
 //
 // A section is "path#Heading": the heading whose text starts with "Heading",
 // running to the next heading of the same or a higher level. A path with no
-// "#" is the whole file. Prints the path it wrote and its size in words.
+// "#" is the whole file. A path given in full (absolute, or starting with ~)
+// is read as given; any other path is read from the worktree's root.
+//
+// Prints { ok: true, path, words }. A named doc, section or research write-up
+// that doesn't exist fails the command with { ok: false, reason, missing }
+// and exit code 1, so a builder never starts without the rules it was meant
+// to read. --no-lessons leaves out the newest lessons, for a caller that
+// sends them itself.
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import { HEAVY_LOCK, LESSONS_FILE, LOOP_DIR, ROOT, alive, loopConfig } from './lib/loop-config.mjs'
 
 const arg = (name) => {
@@ -31,8 +39,16 @@ const list = (value) =>
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
-const read = (path) => readFileSync(join(ROOT, path), 'utf8')
+// Design docs often sit outside the repo (~/projects/x/design/AGENTS.md).
+// Joining the worktree's root onto those made every UI builder's reading say
+// "(No file ...)" instead of the rules.
+const full = (path) => {
+  if (path === '~' || path.startsWith('~/')) return join(homedir(), path.slice(1))
+  return isAbsolute(path) ? path : join(ROOT, path)
+}
+const read = (path) => readFileSync(full(path), 'utf8')
 const config = loopConfig()
+const missing = []
 
 /** Markdown headings outside code fences, with their level and line. */
 function headings(lines) {
@@ -61,11 +77,15 @@ function cut(text, heading) {
 
 function section(ref) {
   const [path, heading] = ref.split('#')
-  if (!existsSync(join(ROOT, path))) return `(No file ${path}.)`
+  if (!existsSync(full(path)) || !statSync(full(path)).isFile()) {
+    missing.push(`${path} doesn't exist (named as "${ref}")`)
+    return ''
+  }
   const text = read(path).replace(/^---\n[\s\S]*?\n---\n/, '')
   if (!heading) return `### ${path}\n\n${text.trim()}`
   const part = cut(text, heading)
-  return part ? `### ${path}\n\n${part}` : `(No section of ${path} starts with "${heading}".)`
+  if (!part) missing.push(`no heading in ${path} starts with "${heading}"`)
+  return part ? `### ${path}\n\n${part}` : ''
 }
 
 const refs = [
@@ -75,13 +95,29 @@ const refs = [
   ]),
 ]
 
-const research = list(arg('research')).flatMap((path) =>
-  existsSync(join(ROOT, path))
-    ? [`### ${path}`, '', read(path).split(/\n## Sources/)[0].trim(), '']
-    : [`(No research write-up at ${path}.)`, ''],
-)
+const research = list(arg('research')).flatMap((path) => {
+  if (existsSync(full(path))) return [`### ${path}`, '', read(path).split(/\n## Sources/)[0].trim(), '']
+  missing.push(`the research write-up ${path} doesn't exist`)
+  return []
+})
 
-const lessons = existsSync(LESSONS_FILE)
+const sectionsText = refs.map(section)
+if (missing.length) {
+  console.info(
+    JSON.stringify(
+      {
+        ok: false,
+        reason: `The prepared reading for task "${task}" names what isn't there: ${missing.join('; ')}. Fix the path or heading in the settings' reading, the task's sections or its research docs; nothing was written.`,
+        missing,
+      },
+      null,
+      2,
+    ),
+  )
+  process.exit(1)
+}
+
+const lessons = !process.argv.includes('--no-lessons') && existsSync(LESSONS_FILE)
   ? readFileSync(LESSONS_FILE, 'utf8')
       .split('\n')
       .filter((l) => l.startsWith('- '))
@@ -159,18 +195,14 @@ function connections(path) {
   ]
 }
 
-const owned = list(arg('files')).filter((path) => {
-  const full = join(ROOT, path)
-  return existsSync(full) && statSync(full).isFile()
-})
+const owned = list(arg('files')).filter((path) => existsSync(full(path)) && statSync(full(path)).isFile())
 const graphOn = config.graph !== false && owned.length > 0 && graphify(['--version'], 10_000) !== null
 if (graphOn) refreshGraph()
 const graphed = graphOn && existsSync(GRAPH) ? owned.flatMap(connections) : []
 
 const sizes = list(arg('files')).flatMap((path) => {
-  const full = join(ROOT, path)
-  if (!existsSync(full)) return [`- ${path} (new)`]
-  if (statSync(full).isDirectory()) return [`- ${path}/ (${readdirSync(full).length} entries)`]
+  if (!existsSync(full(path))) return [`- ${path} (new)`]
+  if (statSync(full(path)).isDirectory()) return [`- ${path}/ (${readdirSync(full(path)).length} entries)`]
   return [`- ${path} (${read(path).split('\n').length} lines)`]
 })
 
@@ -218,7 +250,7 @@ const parts = [
     : []),
   '## The docs your task needs',
   '',
-  ...(refs.length ? refs.map((ref) => section(ref) + '\n') : ['(None named for these areas.)', '']),
+  ...(refs.length ? sectionsText.map((text) => text + '\n') : ['(None named for these areas.)', '']),
   ...(research.length
     ? [
         '## Research decisions',
@@ -230,7 +262,7 @@ const parts = [
     : []),
   '## Readiness standard',
   '',
-  existsSync(join(ROOT, config.readiness)) ? read(config.readiness).trim() : `(No ${config.readiness} yet.)`,
+  existsSync(full(config.readiness)) ? read(config.readiness).trim() : `(No ${config.readiness} yet.)`,
   '',
   ...(lessons.length ? ['## Lessons from earlier runs', '', ...lessons, ''] : []),
 ]
@@ -239,4 +271,4 @@ const dir = join(LOOP_DIR, 'context')
 mkdirSync(dir, { recursive: true })
 const path = join(dir, `${task}.md`)
 writeFileSync(path, text)
-console.info(JSON.stringify({ path, words: text.split(/\s+/).length }))
+console.info(JSON.stringify({ ok: true, path, words: text.split(/\s+/).length }))
