@@ -12,6 +12,7 @@
 //     machine: one run and one heavy process at a time, whichever checkout
 //     they started in.
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -976,6 +977,47 @@ export function shellWriteRefusal(command, ctx, config = loopConfig()) {
     }
   }
   return null
+}
+
+// install.mjs records what it copied in this file of the target repo: the
+// source repo's commit and a sha256 per file, so a copy that was edited by
+// hand, or is out of date, shows up.
+export const MANIFEST = '.claude/build-loop.manifest.json'
+
+/**
+ * The sha256 of one installed loop file. Setup adds the design-reference
+ * tools it finds (mcp__...) to an agent type's tools line, so those are left
+ * out of an agent file's hash.
+ */
+export function loopFileHash(root, rel) {
+  let text = readFileSync(join(root, rel))
+  if (/^\.claude\/agents\/.*\.md$/.test(rel))
+    text = Buffer.from(
+      text.toString('utf8').replace(/^(tools:.*)$/m, (line) =>
+        line
+          .split(',')
+          .filter((t) => !t.trim().startsWith('mcp__'))
+          .join(','),
+      ),
+    )
+  return createHash('sha256').update(text).digest('hex')
+}
+
+/**
+ * How a repo's copy of the loop differs from what install.mjs recorded:
+ * { commit, changed, missing }, or null when it has no manifest.
+ */
+export function manifestDrift(root = ROOT) {
+  const path = join(root, MANIFEST)
+  if (!existsSync(path)) return null
+  const manifest = JSON.parse(readFileSync(path, 'utf8'))
+  const changed = []
+  const missing = []
+  for (const [rel, hash] of Object.entries(manifest.files ?? {})) {
+    if (!existsSync(join(root, rel))) missing.push(rel)
+    else if (loopFileHash(root, rel) !== hash) changed.push(rel)
+  }
+  return { commit: manifest.source?.commit ?? null, changed, missing }
 }
 
 /** True when a process's command line starts a server, a browser or a full build. */

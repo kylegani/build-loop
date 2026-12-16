@@ -2,7 +2,7 @@
 //   node --test scripts/loop/guard.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -502,6 +502,71 @@ describe('the tools each agent type has', () => {
       assert.equal(toolsOf(role).includes('Skill'), skilled.includes(role), `${role} Skill`)
       assert.equal(toolsOf(role).includes('ToolSearch'), role === 'loop-researcher', `${role} ToolSearch`)
     }
+  })
+})
+
+describe('the installer', () => {
+  const INSTALL = join(ROOT, 'install.mjs')
+  const install = (...args) => spawnSync('node', [INSTALL, ...args], { encoding: 'utf8' })
+  const fresh = () => {
+    const target = mkdtempSync(join(tmpdir(), 'loop-install-'))
+    spawnSync('git', ['init', '-q', target])
+    return target
+  }
+
+  it("records the source commit and a sha256 for every file it installs", () => {
+    const target = fresh()
+    assert.equal(install(target).status, 0)
+    const manifest = JSON.parse(readFileSync(join(target, '.claude/build-loop.manifest.json'), 'utf8'))
+    const head = spawnSync('git', ['-C', ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim()
+    assert.equal(manifest.source.commit, head)
+    assert.match(manifest.files['scripts/loop/guard.mjs'], /^[0-9a-f]{64}$/)
+    assert.ok(manifest.files['.claude/agents/loop-builder.md'])
+    assert.ok(manifest.files['.claude/skills/security-check/SKILL.md'])
+  })
+
+  it('--check passes on a fresh copy and lists every file that differs or is missing', () => {
+    const target = fresh()
+    install(target)
+    const clean = install(target, '--check')
+    assert.equal(clean.status, 0, clean.stdout + clean.stderr)
+    writeFileSync(join(target, 'scripts/loop/guard.mjs'), '// edited by hand\n')
+    rmSync(join(target, 'scripts/loop/lib/shell.mjs'))
+    const drift = install(target, '--check')
+    assert.notEqual(drift.status, 0)
+    assert.match(drift.stdout + drift.stderr, /scripts\/loop\/guard\.mjs/)
+    assert.match(drift.stdout + drift.stderr, /scripts\/loop\/lib\/shell\.mjs/)
+    assert.doesNotMatch(drift.stdout + drift.stderr, /loop-builder\.md/)
+  })
+
+  it('--check reads a design tool setup added to the researcher as the same file', () => {
+    const target = fresh()
+    install(target)
+    const file = join(target, '.claude/agents/loop-researcher.md')
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^(tools: .*)$/m, '$1, mcp__refs__search_screens'))
+    assert.equal(install(target, '--check').status, 0)
+  })
+
+  it('--check refuses a repo with no manifest', () => {
+    assert.notEqual(install(fresh(), '--check').status, 0)
+  })
+
+  it('denies reading keys in the settings, keeps what is there, and prints the steps only the owner can take', () => {
+    const target = fresh()
+    mkdirSync(join(target, '.claude'))
+    writeFileSync(join(target, '.claude/settings.json'), JSON.stringify({ permissions: { deny: ['Read(./secrets/**)'] }, sandbox: { enabled: false } }))
+    const r = install(target)
+    const settings = JSON.parse(readFileSync(join(target, '.claude/settings.json'), 'utf8'))
+    for (const rule of ['Read(./secrets/**)', 'Read(**/.dev.vars)', 'Read(**/.env)', 'Read(**/*.pem)']) assert.ok(settings.permissions.deny.includes(rule), rule)
+    assert.equal(settings.sandbox.enabled, false)
+    assert.match(r.stdout, /protect/i)
+    assert.match(r.stdout, /one repo/i)
+    assert.match(r.stdout, /sign out/i)
+    const fresher = fresh()
+    install(fresher)
+    const sandbox = JSON.parse(readFileSync(join(fresher, '.claude/settings.json'), 'utf8')).sandbox
+    assert.equal(sandbox.enabled, true)
+    assert.equal(sandbox.network.allowLocalBinding, true)
   })
 })
 
