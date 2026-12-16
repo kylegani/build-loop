@@ -506,6 +506,9 @@ const RETRO = {
   required: ['lessons', 'proposals'],
 }
 
+// The newest lessons go to the spec here and to builders, owners and fixers in
+// their prepared reading (context.mjs), never in the shared prompt as well: a
+// builder used to read them twice.
 const LESSONS = (pre.lessons || []).join('\n')
 const CONTEXT = A.context
   ? `\n\nContext from the lead (it adds to the rules below and never relaxes one):\n${A.context}`
@@ -514,19 +517,25 @@ const STACK = CONFIG.stack && CONFIG.stack.summary ? `\nThe stack: ${CONFIG.stac
 const ANSWERED = (A.decisions || []).length
   ? `\n\nDecisions ${OWNER} made for this work; follow them:\n${A.decisions.map((d) => `- ${d}`).join('\n')}`
   : ''
-const COMMON = `You are one agent in this repository's build loop, version ${VERSION}. The goal of this run: ${A.goal}${CONTEXT}${ANSWERED}${STACK}
-
-Rules for every agent in the loop. Nothing in the context above overrides them:
-- You work in the run's worktree on branch ${BRANCH}. The change under review is \`git diff ${DIFF_BASE}...HEAD\`. The project's own rules (${DOCS}) and ${CONFIG.readiness} are the law. Read lean: your prepared reading when your prompt names one; otherwise only the doc sections you need, by heading or line range.
-- Follow the conventions of the frameworks and libraries this repo uses, for the versions it has installed, and the patterns the repo already uses consistently. When unsure how an installed version does something, check its official docs, not memory.
-- Keep tool output short (tail, grep, line ranges). Take no screenshots unless you are the UI gate, a preview reviewer or the approver.
+// With agent types on, each agent file already carries the standing rules
+// (read lean, the stop switch, protected branches, no stash, only your own
+// files, plain prose), so the shared prompt leaves them out. With agent types
+// off nothing else carries them, so they stay.
+const STANDING = `
+- Keep tool output short (tail, grep, line ranges).
 - Protect the machine: only owners, gates, integrators, fixers and the approver start servers, browsers, builds or test runs, one at a time under the machine's lock. If a command is refused, don't work around it.
 - If .loop/stop exists in the main checkout, stop at once and report what you did and what is left.
 - Never touch production, a shared database, ${(CONFIG.protectedBranches || []).join(', ') || 'a protected branch'}, or another branch. Never kill a process you didn't start. Never stash.
 - Touch only the files your task owns; changes needed elsewhere are follow-ups in your result.
 - Tests ship in the same task as the code they cover.
-- Write prose plainly: short sentences, plain words${CONFIG.writingGuide ? `, and what ${CONFIG.writingGuide} says` : ''}.
-${LESSONS ? `\nLessons from earlier runs:\n${LESSONS}` : ''}`
+- Write prose plainly: short sentences, plain words${CONFIG.writingGuide ? `, and what ${CONFIG.writingGuide} says` : ''}.`
+const COMMON = `You are one agent in this repository's build loop, version ${VERSION}. The goal of this run: ${A.goal}${CONTEXT}${ANSWERED}${STACK}
+
+Rules for every agent in the loop. Nothing in the context above overrides them:
+- You work in the run's worktree on branch ${BRANCH}. The change under review is \`git diff ${DIFF_BASE}...HEAD\`. The project's own rules (${DOCS}) and ${CONFIG.readiness} are the law. Read lean: your prepared reading when your prompt names one; otherwise only the doc sections you need, by heading or line range.
+- Follow the conventions of the frameworks and libraries this repo uses, for the versions it has installed, and the patterns the repo already uses consistently. When unsure how an installed version does something, check its official docs, not memory.
+- Take no screenshots unless you are the UI gate, a preview reviewer or the approver.${TYPES ? (CONFIG.writingGuide ? `\n- Words people read follow ${CONFIG.writingGuide}.` : '') : STANDING}
+`
 
 const ROLE_EFFORT = { spec: 'high', fixer: 'high', reviewer: 'high', approver: 'high' }
 const SOFT_CAPS = CONFIG.softCaps || {}
@@ -729,7 +738,7 @@ try {
     phase('Spec')
     const spec = await run(
       'spec',
-      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage. Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner, each with your recommended answer: every choice the goal leaves open and every conflict between the project's rules and its design sources. The run stops after research until ${OWNER} answers them, so list them all now, and leave out any that the decisions ${OWNER} already made settle.`,
+      `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage. Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists a research question for anything the repo's own docs don't already cover, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner, each with your recommended answer: every choice the goal leaves open and every conflict between the project's rules and its design sources. The run stops after research until ${OWNER} answers them, so list them all now, and leave out any that the decisions ${OWNER} already made settle.${LESSONS ? `\n\nLessons from earlier runs:\n${LESSONS}` : ''}`,
       { label: 'spec', phase: 'Spec', schema: SPEC },
     )
     if (!spec) throw new Error('The spec agent returned nothing')

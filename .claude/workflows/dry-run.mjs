@@ -1119,6 +1119,39 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   )
 }
 
+// --- What every prompt carries -------------------------------------------------------
+{
+  // The newest lessons went in the shared prompt and in the prepared reading,
+  // so a builder read them twice (review, finding 4).
+  const lesson = '- 2026-12-01: every finding needs a fix task'
+  const spec = () => ({ specPath: 's', decisions: [], tasks: [task('a', { readiness: 'x'.repeat(50) })] })
+  const r = await runLoop(
+    { goal: 'g', stages: ['spec', 'build', 'verify'] },
+    { spec, start: { ...START, lessons: [lesson], config: { ...SETTINGS, useAgentTypes: true } } },
+  )
+  const withLesson = Object.entries(r.prompts).filter(([, p]) => p.includes(lesson)).map(([l]) => l)
+  check(
+    'lessons are sent once: in the prepared reading, and to the spec, which has none',
+    JSON.stringify(withLesson) === JSON.stringify(['spec']) &&
+      /context\.mjs --task a /.test(r.prompts['build:a']) &&
+      !/--no-lessons/.test(r.prompts['build:a']),
+  )
+}
+{
+  // The agent files carry the standing rules; the shared prompt repeated them.
+  const on = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, withSettings({ useAgentTypes: true }))
+  const off = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] })
+  const repeated = /\.loop\/stop|Never stash|Touch only the files your task owns/
+  check(
+    'with agent types on, the shared prompt leaves out the rules the agent files carry; with them off it keeps them',
+    !repeated.test(on.prompts['gate:tests']) &&
+      !repeated.test(on.prompts['build:a']) &&
+      /git diff origin\/develop\.\.\.HEAD/.test(on.prompts['gate:tests']) &&
+      repeated.test(off.prompts['gate:tests']) &&
+      repeated.test(off.prompts['build:a']),
+  )
+}
+
 // --- Decisions before building -------------------------------------------------------
 {
   // Minerva's first slice logged the spec's questions and built on; the owner
