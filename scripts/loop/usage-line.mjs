@@ -28,6 +28,7 @@ try {
   const { five_hour: hours, seven_day: week } = believed(usage)
   const clock = (ms) => new Date(ms).toTimeString().slice(0, 5)
   if (hours) parts.push(`5-hour ${Math.round(hours.used)}% (resets ${clock(hours.resetsAt)})`)
+  else if (week) parts.push('5-hour not reported')
   if (week) parts.push(`week ${Math.round(week.used)}%`)
   const plan = currentPlan(loopConfig())
   const runs = Object.keys(plan.shares).length

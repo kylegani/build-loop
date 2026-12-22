@@ -85,7 +85,7 @@ Rules live in the agent types and the guard hook (`scripts/loop/guard.mjs`), whi
 
   | Level | When | What happens |
   | --- | --- | --- |
-  | unknown | no reading has changed for `freshMinutes` | at most `maxParallel` agents a run, `unknownTotal` in all |
+  | unknown | no reading has changed for `freshMinutes`, or the 5-hour figure is missing | at most `maxParallel` agents a run, `unknownTotal` in all |
   | grow | room to spare | one more agent every `changeMinutes`, up to `maxTotal`, when a run has work for it |
   | hold | on course to come close, or too soon after a change to tell | no change |
   | slow | on course to pass `drain` before the 5-hour reset | half as many |

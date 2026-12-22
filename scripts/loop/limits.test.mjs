@@ -119,6 +119,11 @@ describe('the usage status line', () => {
     assert.match(out.stdout, /^5-hour 34% \(resets \d\d:\d\d\) · week 12%$/)
     assert.equal(believed(JSON.parse(readFileSync(t.file('usage.json'), 'utf8'))).five_hour.used, 34.4)
   })
+  it('says so when the 5-hour figure is missing', () => {
+    const t = setup()
+    const out = line(t, JSON.stringify({ rate_limits: limits(null, 26) }))
+    assert.equal(out.stdout, '5-hour not reported · week 26%')
+  })
   it('always prints one line and exits 0, whatever it is given', () => {
     const t = setup()
     for (const input of ['', 'not json', '{}', '{"rate_limits":null}', '{"rate_limits":{"five_hour":{}}}']) {
