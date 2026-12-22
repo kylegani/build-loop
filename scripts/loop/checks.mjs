@@ -15,7 +15,8 @@
 //                only those once. A pass then makes them flaky, not failed: a
 //                failure in a file the change never touched is often a timer
 //                or a race.
-// Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check], flaky?: [file] }.
+// Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check], flaky?: [file] },
+// or { ok: false, busy: true, note } when another heavy process kept the machine.
 //
 // Every check runs at the root of the worktree the command was started in
 // (any folder inside it), even when the script itself is another checkout's
@@ -57,7 +58,23 @@ const only = arg('only')
   ?.split(',')
   .map((s) => s.trim())
 
-takeHeavyLock('the loop check script', { waitMs: 8 * 60 * 1000 })
+takeHeavyLock('the loop check script', {
+  waitMs: 8 * 60 * 1000,
+  // Another run's tests can hold the machine for longer than one command may
+  // wait. That says nothing about this change, so it is reported apart from a
+  // failure and the caller runs the command again.
+  onBusy: (holder) => {
+    console.info(
+      JSON.stringify({
+        ok: false,
+        busy: true,
+        failures: [],
+        note: `Nothing was checked: ${holder.what} (process ${holder.pid}) has used the machine since ${holder.since}. Run this command again; it waits up to 8 minutes each time.`,
+      }),
+    )
+    process.exit(0)
+  },
+})
 
 function sh(command, args) {
   const r = args

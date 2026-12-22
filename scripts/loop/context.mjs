@@ -26,7 +26,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import { HEAVY_LOCK, LESSONS_FILE, LOOP_DIR, ROOT, alive, loopConfig } from './lib/loop-config.mjs'
 
 const arg = (name) => {
@@ -267,7 +267,8 @@ const parts = [
   ...(lessons.length ? ['## Lessons from earlier runs', '', ...lessons, ''] : []),
 ]
 const text = parts.join('\n')
-const dir = join(LOOP_DIR, 'context')
+// A folder per worktree: two runs can both have a task named "schema".
+const dir = join(LOOP_DIR, 'context', basename(ROOT))
 mkdirSync(dir, { recursive: true })
 const path = join(dir, `${task}.md`)
 writeFileSync(path, text)

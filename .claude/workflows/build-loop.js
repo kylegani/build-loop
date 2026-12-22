@@ -5,7 +5,7 @@ export const meta = {
   whenToUse:
     'Any feature, redesign or cleanup that touches more than a couple of files, and the periodic readiness audit. Make the run its worktree first (node scripts/loop/run.mjs worktree --slug <slug>), enter it, and run this by scriptPath. The build-loop skill explains the stages and the args.',
   phases: [
-    { title: 'Preflight', detail: 'run lock, settings, earlier state, lessons, cost estimate' },
+    { title: 'Preflight', detail: 'register the run, settings, earlier state, lessons, cost estimate, usage' },
     { title: 'Spec', detail: 'goal to decisions and a task graph with readiness answers' },
     {
       title: 'Research',
@@ -39,7 +39,7 @@ export const meta = {
 //   slug            the run's name: its branch, worktree and folder under
 //                   docs/build-loop/runs/ (default 'change')
 //   title           the pull request's title
-//   runId           this run's id for the run lock (default the slug)
+//   runId           this run's id (default the slug)
 //   tasks           a ready task graph, which skips the Spec stage
 //   context         extra instructions every agent reads; they never relax a rule
 //   stages          default spec, research, build, verify, document, approve,
@@ -48,7 +48,10 @@ export const meta = {
 //                   security or copy run the gate that took them over)
 //   maxFixRounds    default from the settings (1); a round after the first runs
 //                   only when the one before it fixed a finding
-//   model, maxParallel, effort, useAgentTypes, turnCap   override the settings
+//   model, effort, useAgentTypes, turnCap   override the settings
+//   maxParallel     the most agents this run uses at once. Without it the number
+//                   follows the account's usage and what other runs need
+//                   (agents in the settings)
 //   allowOverBudget build and fix even when the spend is over budget
 //   decisions       decisions the owner made: the spec, builders and the docs
 //                   gate follow them. A run whose spec leaves a decision for the
@@ -66,7 +69,7 @@ export const meta = {
 // Acceptance statements are tagged [unit], [e2e], [ui], [deployed] or
 // [script] for the check that proves them.
 // ---------------------------------------------------------------------------
-const VERSION = '2.1'
+const VERSION = '2.2'
 const A = args || {}
 if (!A.goal) throw new Error('build-loop needs args.goal')
 const SLUG = A.slug || 'change'
@@ -81,6 +84,7 @@ const RUN_DIR = `docs/build-loop/runs/${SLUG}`
 const SPEC_PATH = `${RUN_DIR}/spec.md`
 const TASKS_PATH = `${RUN_DIR}/tasks.json`
 const CI_POLLS = 9
+const BUSY_WAITS = 20
 log(`build-loop ${VERSION}: ${SLUG}`)
 
 const RUNNER = {
@@ -266,7 +270,7 @@ const planned = {
   gate: 4,
 }
 const pre = await control(
-  `node scripts/loop/run.mjs start --slug ${SLUG} --run ${RUN_ID} --planned ${quote(planned)}`,
+  `node scripts/loop/run.mjs start --slug ${SLUG} --run ${RUN_ID} --planned ${quote(planned)}${A.maxParallel ? ` --max ${Math.max(1, Math.floor(Number(A.maxParallel)) || 1)}` : ''}`,
   'start',
 )
 if (!pre.ok) throw new Error(pre.reason || 'The preflight failed.')
@@ -291,7 +295,17 @@ const GATE_OF = {
 }
 const GATES = [...new Set((A.gates || ['tests', 'access', 'words', 'ui']).flatMap((g) => GATE_OF[g] || [g]))]
 const MODEL = A.model ?? CONFIG.model
-const MAX_PARALLEL = Math.max(1, A.maxParallel ?? CONFIG.maxParallel)
+// How many agents to run at once. It starts at maxParallel; before each group
+// of agents, and each time one ends with others waiting, the script says how
+// many this run may use now, from the account's usage and what other runs
+// need (scripts/loop/lib/runs.mjs). Zero means usage is nearly out: the run
+// saves what it has and ends as paused, and the same slug carries on after
+// the reset.
+const ADAPTS = Boolean(CONFIG.agents)
+const HARD_MAX = Math.max(1, A.maxParallel ?? (ADAPTS ? CONFIG.agents.maxPerRun : CONFIG.maxParallel))
+const FIXED = Math.max(1, Math.min(HARD_MAX, CONFIG.maxParallel))
+let slotsNow = FIXED
+let slotCalls = 0
 const EFFORT = A.effort || CONFIG.effort
 const TYPES = A.useAgentTypes ?? CONFIG.useAgentTypes
 const TURN_CAP = A.turnCap ?? CONFIG.turnCap
@@ -315,7 +329,7 @@ const COMMIT_FORM =
     ? 'one conventional commit, `type(scope): subject` (feat for a new capability, fix for a correction)'
     : 'one commit with a short subject line'
 log(
-  `Preflight: the ${FLOW} flow, ${MAX_PARALLEL} agents at once, effort ${EFFORT}, agent types ${TYPES ? 'on' : 'off'}, code graph ${GRAPH ? 'on' : 'off'}, CI ${GITHUB ? 'on GitHub' : 'off'}, approve ${MERGE_MODE ? 'merges' : 'hands back'}. ${DONE_BEFORE.size} tasks done in earlier runs. Estimate ${Math.round(((pre.estimate && pre.estimate.tokens) || 0) / 1e6)}M tokens${pre.estimate && pre.estimate.overBudget ? ', over budget' : ''}.`,
+  `Preflight: the ${FLOW} flow, ${ADAPTS ? `up to ${HARD_MAX}` : FIXED} agents at once${ADAPTS ? ' as usage allows' : ''}, effort ${EFFORT}, agent types ${TYPES ? 'on' : 'off'}, code graph ${GRAPH ? 'on' : 'off'}, CI ${GITHUB ? 'on GitHub' : 'off'}, approve ${MERGE_MODE ? 'merges' : 'hands back'}. ${DONE_BEFORE.size} tasks done in earlier runs. Estimate ${Math.round(((pre.estimate && pre.estimate.tokens) || 0) / 1e6)}M tokens${pre.estimate && pre.estimate.overBudget ? ', over budget' : ''}.`,
 )
 // A retro proposal whose problem came back in another run, and a copy of the
 // loop with no install manifest (scripts/loop/run.mjs start).
@@ -551,7 +565,7 @@ const ANSWERED = (A.decisions || []).length
 const STANDING = `
 - Keep tool output short (tail, grep, line ranges).
 - Protect the machine: only owners, gates, integrators, fixers and the approver start servers, browsers, builds or test runs, one at a time under the machine's lock. If a command is refused, don't work around it.
-- If .loop/stop exists in the main checkout, stop at once and report what you did and what is left.
+- If a hook says the run was stopped or tells you to wind down, do what it says at once and report what you did and what is left.
 - Never touch production, a shared database, ${(CONFIG.protectedBranches || []).join(', ') || 'a protected branch'}, or another branch. Never kill a process you didn't start. Never stash.
 - Touch only the files your task owns; changes needed elsewhere are follow-ups in your result.
 - Tests ship in the same task as the code they cover.
@@ -625,23 +639,80 @@ const runFixer = async (prompt, opts) => {
   ).catch(() => null)
 }
 
-// Runs fn over items with at most n at once and keeps each result at its
-// item's index (null when the agent failed).
-async function pool(items, n, fn) {
-  const out = new Array(items.length).fill(null)
+// Asks how many agents this run may use now, of the `want` it has work for.
+// When the answer can't be read the last number stays, never more.
+const askSlots = async (want, phaseName) => {
+  if (!ADAPTS) return slotsNow
+  const r = await control(
+    `node scripts/loop/run.mjs slots --slug ${SLUG} --want ${Math.min(HARD_MAX, Math.max(1, want))}`,
+    `slots-${++slotCalls}`,
+    phaseName,
+  )
+  if (r.stopped) markStopped()
+  if (!r.ok || !Number.isInteger(r.slots)) {
+    log(`The number of agents stays at ${slotsNow}: ${r.reason || 'the answer could not be read'}`)
+    return slotsNow
+  }
+  const next = Math.min(HARD_MAX, r.slots)
+  if (next !== slotsNow) log(`Agents at once: ${slotsNow} to ${next} (${r.level}). ${r.reason || ''}`)
+  slotsNow = next
+  if (next === 0) pause(r)
+  return next
+}
+const markStopped = () => {
+  if (stopped) return
+  stopped = true
+  log('The run was stopped. Winding down.')
+}
+const pause = (r) => {
+  if (result.paused) return
+  stopped = true
+  result.paused = { reason: r.reason || 'Usage is nearly out.', resumeAt: r.resumeAt || null }
+  log(`Paused for usage: ${result.paused.reason} Run the same slug again after ${r.resumeAt || 'the reset'}.`)
+}
+
+// Runs fn over items and keeps each result at its item's index (null when the
+// agent failed, NOT_STARTED when the run was stopped or paused first). How
+// many run at once follows askSlots: a lane beyond the number waits, and lanes
+// open as it rises. A running agent is never cut off here; the guard hook
+// winds agents down when usage is close to its limit.
+const NOT_STARTED = Object.freeze({ notStarted: true })
+const started = (r) => r !== NOT_STARTED
+async function pool(items, fn, phaseName = 'Build') {
+  const out = new Array(items.length).fill(NOT_STARTED)
   let next = 0
-  const lane = async () => {
-    while (next < items.length) {
+  let wake = []
+  const wakeAll = () => {
+    const waiting = wake
+    wake = []
+    for (const go of waiting) go()
+  }
+  const left = () => (stopped ? 0 : items.length - next)
+  // One item needs no more than the agent every run is allowed.
+  if (items.length > 1 || slotsNow === 0) await askSlots(items.length, phaseName)
+  let busy = 0
+  const lane = async (index) => {
+    while (left() > 0) {
+      if (index >= slotsNow) {
+        await new Promise((go) => wake.push(go))
+        continue
+      }
       const i = next++
+      busy += 1
       try {
         out[i] = await fn(items[i], i)
       } catch (e) {
         log(`An agent failed before returning: ${(e && e.message) || e}`)
         out[i] = null
       }
+      busy -= 1
+      // What is running still counts as wanted, so the share isn't cut below it.
+      if (left() > 0) await askSlots(left() + busy, phaseName)
+      wakeAll()
     }
+    wakeAll()
   }
-  await parallel(Array.from({ length: Math.min(n, items.length) }, () => lane))
+  await parallel(Array.from({ length: Math.min(HARD_MAX, items.length) }, (_, index) => () => lane(index)))
   return out
 }
 
@@ -667,6 +738,8 @@ const result = {
   retro: null,
   warnings: pre.warnings || [],
   stopped: false,
+  // { reason, resumeAt } when usage was nearly out and the run saved and ended.
+  paused: null,
 }
 let stopped = false
 let approval = null
@@ -692,9 +765,29 @@ const judge = (g) => {
 // The check script's failures, one per check, with the error text a fixer
 // starts from. A runner failure counts as a failed check, never as a pass.
 const runChecks = async (label) => {
-  const r = await control(`node scripts/loop/checks.mjs --base ${DIFF_BASE}`, label, 'Checks')
+  let r = await control(`node scripts/loop/checks.mjs --base ${DIFF_BASE}`, label, 'Checks')
+  // Another run's tests hold the machine: wait for them, about 8 minutes a call.
+  for (let i = 2; r.busy && i <= BUSY_WAITS; i++) r = await control(`node scripts/loop/checks.mjs --base ${DIFF_BASE}`, `${label}-wait-${i}`, 'Checks')
+  if (r.busy) return { ok: false, failures: [{ check: 'machine', output: r.note || 'Another heavy process kept the machine.' }] }
   if (r.runnerFailed) return { ok: false, failures: [{ check: 'runner', output: r.reason }] }
   return r
+}
+// Takes in what other runs merged into the base branch, so the checks and
+// gates judge the change as it will merge. A conflict, or two migrations with
+// one number, goes to a fixer once. Returns { updated } or { reason }.
+const takeBase = async (label) => {
+  if (!GITHUB) return { updated: false }
+  const update = (name) => control(`node scripts/loop/ship.mjs update --slug ${SLUG}`, name, 'Checks')
+  const first = await update(label)
+  if (first.ok) return { updated: Boolean(first.updated) }
+  if (!['conflict', 'migrations'].includes(first.stage)) return { reason: `${BASE} could not be taken in: ${first.reason || 'no reason given'}` }
+  log(`Taking in ${BASE}: ${first.reason}`)
+  await runFixer(
+    `Another change merged into ${BASE} while this one was built. ${first.reason}\n\n${first.stage === 'conflict' ? `Run \`git merge --no-ff origin/${BASE}\` and resolve every conflict so both changes keep working: read what the other change was for (\`git log -p HEAD..origin/${BASE} -- <file>\`) before you choose. In docs/build-loop/ keep both sides' entries. ` : ''}The other change is merged and may have run, so its migrations stay exactly as they are; this branch's unmerged migration takes the next free number, made again with the project's own command. Run \`node scripts/loop/checks.mjs --base ${DIFF_BASE}\`, then commit as ${COMMIT_FORM}${TRAILER}. If the two changes want different behaviour in one place, don't choose: put it in notFixed as a decision for ${OWNER}, and run \`git merge --abort\`.`,
+    { label: `fix:${label}`, phase: 'Checks', schema: FIX },
+  )
+  const again = await update(`${label}-again`)
+  return again.ok ? { updated: true } : { reason: `${BASE} could not be taken in: ${again.reason || first.reason}` }
 }
 // Pushes the branch and opens (or updates) the pull request, then reads CI
 // until it settles. The script waits at most about 9 minutes per call, so a
@@ -748,16 +841,16 @@ try {
         'Integrity, failure and operations: atomic writes, repeat safety, audit records, webhooks and background jobs, rate limits, migrations, settings read by code but set nowhere, complete screens.',
       ],
     ]
-    const found = await pool(LENSES, MAX_PARALLEL, ([lens, scope]) =>
+    const found = await pool(LENSES, ([lens, scope]) =>
       run(
         'reviewer',
         `Audit the whole repository, not a diff, through the "${lens}" lens, against ${CONFIG.readiness}: ${scope} Report every rule that does not hold, with evidence. Name the rules you checked and found holding in the summary.`,
         { label: `audit:${lens}`, phase: 'Audit', schema: GATE },
       ).then((g) => g && { ...g, gate: lens }),
     )
-    const findings = found.filter(Boolean).flatMap((g) => g.findings.map((f) => ({ ...f, lens: g.gate })))
+    const findings = found.filter((g) => g && started(g)).flatMap((g) => g.findings.map((f) => ({ ...f, lens: g.gate })))
     log(`Audit: ${findings.length} findings`)
-    const plan = await run(
+    const plan = stopped ? null : await run(
       'spec',
       `Turn these readiness audit findings into a task graph that fixes them, following the change-spec skill. Group findings into tasks by the files they touch; every task's files are disjoint from any task that could run beside it. Write it to ${RUN_DIR}/audit.md with the findings table.\n\nFindings:\n${findings.map((f) => `- [${f.severity}, ${f.lens}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}`,
       { label: 'audit:plan', phase: 'Audit', schema: SPEC },
@@ -824,7 +917,7 @@ try {
         vendor:
           "the vendor's own API documentation, or a fact the repo's docs record as tested. Say plainly when the docs don't settle the question, and what the builder should do then.",
       }
-      await pool(needs, MAX_PARALLEL, (t) => {
+      await pool(needs, (t) => {
         const questions = t.research.slice(0, 2)
         const doc = `docs/build-loop/research/${SLUG}/${t.id}.md`
         return run(
@@ -889,10 +982,8 @@ try {
       },
       `state-${wave}`,
     )
-    if (r.stopped) {
-      stopped = true
-      log('The run was stopped (.loop/stop). Winding down.')
-    }
+    if (r.stopped) markStopped()
+    if (r.slots === 0) pause(r)
     return r
   }
 
@@ -981,8 +1072,8 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
 
   const absorb = (t, r) => {
     if (r && r.status === 'done') done.add(t.id)
-    else if (r && r.status === 'partial' && (t.partials = (t.partials || 0) + 1) < 2)
-      t.brief += `\n\nAn earlier attempt stopped at the turn cap. What it said was left: ${r.notes}`
+    else if (r && r.status === 'partial' && (stopped || (t.partials = (t.partials || 0) + 1) < 2))
+      t.brief += `\n\nAn earlier attempt stopped early. What it said was left: ${r.notes}`
     else {
       blocked.add(t.id)
       blockedWhy[t.id] = (r && r.notes) || 'The agent returned no result.'
@@ -1174,8 +1265,12 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         { label: `${label}-retry`, ...opts },
       )
     }
+    let groupsLeft = 0
     const ownGroup = async (group, suffix) => {
       for (const t of group) {
+        // A group can be hours of owners one after the other, so ask between them.
+        if (t !== group[0] && !stopped) await askSlots(groupsLeft, 'Build')
+        if (stopped) break
         // A dependency left partial or blocked holds this task back; a second
         // pass, or the lead, picks it up.
         if ((t.dependsOn || []).some((d) => !done.has(d))) continue
@@ -1217,7 +1312,8 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       const groups = groupsOf(remaining())
       log(`Owners${pass ? ` (pass ${pass + 1})` : ''}: ${groups.map((g) => g.map((t) => t.id).join(' > ')).join(' | ')}`)
       const suffix = pass ? `-pass${pass + 1}` : ''
-      await pool(groups, MAX_PARALLEL, (g) => ownGroup(g, suffix))
+      groupsLeft = groups.length
+      await pool(groups, (g) => ownGroup(g, suffix).finally(() => (groupsLeft -= 1)))
       for (const t of groups.flat().filter((x) => x.designRisk && done.has(x.id))) {
         await preview(t)
         t.designRisk = false
@@ -1257,6 +1353,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         break
       }
       wave += 1
+      const builtBefore = result.built.length
       if (riskyReady.length) {
         const t = riskyReady[0]
         log(`Preview: ${t.id}`)
@@ -1276,16 +1373,22 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
           }
         }
         log(`Wave ${wave}: ${batch.map((t) => t.id).join(', ')}`)
-        const results = await pool(batch, MAX_PARALLEL, (t) => buildOne(t, 'Build'))
-        allowance -= batch.length
-        results.forEach((r, i) => absorb(batch[i], r))
+        const results = await pool(batch, (t) => buildOne(t, 'Build'))
+        // A task the run paused before stays to be built, not blocked.
+        const ran = results.filter(started).length
+        allowance -= ran
+        results.forEach((r, i) => started(r) && absorb(batch[i], r))
+        if (!ran) {
+          await record(wave)
+          break
+        }
       }
       const follows = followUpTasks()
       tasks.push(...follows)
       for (const f of follows) ids.add(f.id)
       phase('Integrate')
       const builtThisWave = result.built
-        .slice(-MAX_PARALLEL * 4)
+        .slice(builtBefore)
         .filter((b) => b.status === 'done')
         .map((b) => `${b.id}: ${b.notes.slice(0, 160)}`)
       const integration = await run(
@@ -1304,6 +1407,9 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       .filter((t) => !done.has(t.id))
       .map((t) => `${t.id} (${blocked.has(t.id) ? `blocked: ${blockedWhy[t.id] || 'no reason recorded'}` : 'not reached'})`)
   }
+
+  // A stopped or paused run gives the lead the tasks to pass when it goes on.
+  if (stopped && tasks.length) result.taskGraph = tasks
 
   // --- Verify: scripts, then CI, then the gates that need judgement --------------
   const waitsOnBlocked = (t, seen = new Set()) =>
@@ -1420,7 +1526,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       summary: `The ${name} gate agent returned nothing${why ? ` (${why})` : ''}, so this gate judged nothing.`,
       findings: [],
     })
-    const results = await pool(active, MAX_PARALLEL, (g) =>
+    const results = await pool(active, (g) =>
       run('gate', `${GATE_PROMPTS[g]()} Fix nothing.`, {
         label: `gate:${g}`,
         phase: 'Verify',
@@ -1433,7 +1539,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         (e) => noResult(g, (e && e.message) || String(e)),
       ),
     )
-    return results.filter(Boolean).map(judge)
+    return results.map((r, i) => (started(r) ? r : noResult(active[i], 'the run was stopped or paused first'))).filter(Boolean).map(judge)
   }
   const failed = (g) => !g.pass
   // A recheck gets exactly what was sent for fixing from its gate: its blocker
@@ -1488,7 +1594,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
   const runFixers = async (round, findings) => {
     const groups = fixGroups(findings)
     log(`Fix round ${round}: ${findings.length} findings, ${groups.length} fixers`)
-    return pool(groups, MAX_PARALLEL, (g, i) =>
+    return pool(groups, (g, i) =>
       runFixer(
         `Fix round ${round}, ${g.file}:\n${g.items.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}\n\nFix every finding, starting in ${g.file}. If a finding is wrong, say why. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation goes in notFixed as a decision for the lead. Don't commit: the loop commits after the round. Stop at about ${FIXER_CAP} tool calls and report what is left.`,
         { label: `fix:r${round}-${i + 1}`, phase: 'Fix', schema: FIX },
@@ -1606,7 +1712,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
         }
       if (!batch.length) batch.push(left[0])
       for (const t of batch) left.splice(left.indexOf(t), 1)
-      const built = await pool(batch, MAX_PARALLEL, (t) =>
+      const built = await pool(batch, (t) =>
         runFixer(fixPrompt(t, round), {
           label: `fix:r${round}-${fixTasks.indexOf(t) + 1}`,
           phase: 'Fix',
@@ -1618,7 +1724,9 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
         const t = batch[i]
         finished.add(t.id)
         results.push(
-          r ? { ...r, id: t.id } : { id: t.id, status: 'failed', changedFiles: [], notes: 'Two fixers returned no result.', followUps: [] },
+          r && started(r)
+            ? { ...r, id: t.id }
+            : { id: t.id, status: 'failed', changedFiles: [], notes: r ? 'The run was stopped or paused before this fix started.' : 'Two fixers returned no result.', followUps: [] },
         )
       })
     }
@@ -1661,11 +1769,15 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
     else {
       if (leftOut.length) log(`Verify runs without the blocked work: ${leftOut.map((t) => t.id).join(', ')}`)
       phase('Checks')
-      result.checks = await runChecks('checks')
-      phase('CI')
-      result.ci = await runCi('verify')
-      if (!ciHasResult(result.ci)) {
-        result.verifyStopped = ciMissing(result.ci)
+      const base = await takeBase('update')
+      if (base.reason) result.verifyStopped = base.reason
+      else {
+        result.checks = await runChecks('checks')
+        phase('CI')
+        result.ci = await runCi('verify')
+        if (!ciHasResult(result.ci)) result.verifyStopped = ciMissing(result.ci)
+      }
+      if (result.verifyStopped) {
         log(`Verify stopped before the gates: ${result.verifyStopped}`)
       }
     }
@@ -1705,7 +1817,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
           log(`No second fix round: round ${result.fixRounds} fixed nothing.`)
           break
         }
-        const spent = await control('node scripts/loop/run.mjs usage', 'usage', 'Fix')
+        const spent = await control(`node scripts/loop/run.mjs usage --slug ${SLUG}`, 'usage', 'Fix')
         if (!A.allowOverBudget && spent.context > CONFIG.budgetTokens) {
           log(
             `Fix rounds stopped: the run has read ${Math.round(spent.context / 1e6)}M tokens against a ${Math.round(CONFIG.budgetTokens / 1e6)}M budget. Over to the lead.`,
@@ -1850,11 +1962,24 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
       ...(risk.runnerFailed ? [] : risk.reasons || []),
       ...(result.checks && !result.checks.ok ? [`Checks still fail: ${result.checks.failures.map((f) => f.check).join(', ')}`] : []),
       ...(!ciPassed(result.ci) ? [`CI is ${result.ci ? result.ci.state : 'not run'}${result.ci && result.ci.reason ? `: ${result.ci.reason}` : ''}`] : []),
-      ...(result.verifyStopped ? ['No gate ran: Verify stopped before the gates.'] : []),
+      ...(result.verifyStopped ? [`No gate ran: ${result.verifyStopped}`] : []),
       ...result.gates.filter(failed).map((g) => `Gate ${g.gate} fails: ${g.summary}`),
       ...result.decisions.map((d) => `Decision open: ${d}`),
       ...(leftOut.length ? [`Not built: ${leftOut.map((t) => t.id).join(', ')}`] : []),
     ]
+    // The gates and fix rounds can take hours, and another run can merge in
+    // that time. Take it in and check the two together before a merge.
+    if (!certain.length && MERGE_MODE) {
+      const base = await takeBase('update-merge')
+      if (base.reason) certain.push(base.reason)
+      else if (base.updated) {
+        result.checks = await runChecks('checks-merge')
+        const missingProjects = (result.ci && result.ci.missingProjects) || []
+        result.ci = { ...(await runCi('merge')), missingProjects }
+        if (!result.checks.ok) certain.push(`Checks fail with the newest ${BASE}: ${result.checks.failures.map((f) => f.check).join(', ')}`)
+        if (!ciPassed(result.ci)) certain.push(`CI is ${result.ci.state} with the newest ${BASE}`)
+      }
+    }
     const reasons = [
       ...(MERGE_MODE ? [] : [`This project's approver never merges (approve.mode is "${(CONFIG.approve && CONFIG.approve.mode) || 'hand-back'}"${GITHUB ? '' : ', and CI is off'}).`]),
       ...(risk.runnerFailed ? [`The risk check didn't run: ${risk.reason}`] : []),
@@ -1980,7 +2105,8 @@ Screens the run changed: ${uiTasks.map((t) => (t.routes || []).join(', ') || t.t
 // about a problem that comes back and the loop-maintain skill, in the build
 // loop's own repo, turns them into checks. Five retros returned 37 proposals as
 // sentences in this result and none became a check (Minerva, first slice).
-if (has('retro') && !result.waitingOnOwner) {
+// A run paused for usage looks back when it finishes, not now.
+if (has('retro') && !result.waitingOnOwner && !result.paused) {
   phase('Retro')
   const earlier = (pre.openProposals || []).map((p) => `- ${p.id} (${p.kind}, ${p.target}): ${p.problem}`).join('\n')
   result.retro = await run(

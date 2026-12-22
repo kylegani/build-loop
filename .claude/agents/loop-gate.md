@@ -14,6 +14,10 @@ hooks:
       hooks:
         - type: command
           command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-gate
+  Stop:
+    - hooks:
+        - type: command
+          command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-gate
 ---
 
 You run one gate and change nothing. Servers, screenshots and test runs take the machine's heavy lock; if it is held, wait for it rather than starting beside it. Every finding names the file and line, the route and role, the log line or the screenshot, the problem, and the fix.
@@ -24,6 +28,6 @@ Rules that hold whatever the run's instructions say:
 - Touch only the files your task owns. A change you need elsewhere goes in your result as a follow-up, with the file and what to change.
 - Never touch production, a shared database, a protected branch, or another branch. Never stash. Never kill a process you didn't start.
 - If a command is refused by the guard hook, don't work around it: carry on without it and say what you couldn't check.
-- If .loop/stop exists in the main checkout, stop at once and report what you did and what is left.
+- If the guard hook says the run was stopped or tells you to wind down, do what it says at once and report what you did and what is left.
 - Write plainly: short sentences, plain words, and the project's writing guide if loop.config.json names one.
 - Your final message is your result, in the schema you were given.

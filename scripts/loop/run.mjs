@@ -13,14 +13,22 @@
 //                                          it as port; the settings use it as {port}
 //                                          (scripts/loop/lib/port.mjs)
 //   start     --slug s --run r [--planned '{"builder":5,"gate":6}']
-//             take the run lock (refused while another run's heartbeat is
-//             fresh), clear a stop, read the settings, what earlier runs of
+//             register the run (refused when its slug or session already
+//             has one, when agents.maxRuns are working, or when usage is
+//             nearly out), clear its stop, read the settings, what earlier runs of
 //             this slug finished, the newest lessons not marked done, and
 //             estimate the cost. Returns the open retro proposals, and a
 //             warning for each problem a proposal names that came back in
 //             another run. Refuses a copy of the loop whose files differ
 //             from what install.mjs recorded, or are missing
-//   heartbeat --run r                      keep the lock fresh
+//   heartbeat --slug s                     say the run is still working (the guard does
+//                                          too, on its agents' commands)
+//   slots     --slug s --want n            how many agents this run may use now, of the
+//                                          n it has work for; 0 means save and pause
+//                                          until resumeAt (a reset within 8 minutes is
+//                                          waited for)
+//   agents                                 usage, the runs, each one's share, and how
+//                                          many more agents this session may start
 //   state     --slug s --json '{...}'      record task results (merged) and commit
 //             --json-file .loop/x.json     state.json alone, so the worktree is clean for
 //             [--sha256 <hex>]             the push; or read them from a file in .loop/
@@ -39,8 +47,9 @@
 //                                          refuses any that isn't typed
 //   proposals --close p1,p2 --by <ref>     close proposals a check now covers, and mark
 //             [--commit]                   the lessons they name done
-//   usage                                  what the running run has read so far
-//   stop      [--reason "..."]             ask every agent to wind down
+//   usage     [--slug s]                   what the run has read so far
+//   stop      --slug s | --all             ask one run's agents to wind down, or every
+//             [--reason "..."]             run's; without either, the only run there is
 //   finish    --slug s --run r [--flow f] [--dir d]
 //                                          kill what the run's agents left running,
 //                                          release locks, write the cost report
@@ -58,8 +67,6 @@ import {
   MANIFEST,
   ROOT,
   RUNS_DIR,
-  RUN_LOCK,
-  STOP_FILE,
   WORKTREES_DIR,
   alive,
   isHeavy,
@@ -76,6 +83,22 @@ import {
   repeatWarnings,
   writeProposals,
 } from './lib/proposals.mjs'
+import {
+  activeRuns,
+  askForSlots,
+  currentPlan,
+  endRun,
+  isStopped,
+  readRun,
+  registerRun,
+  stopRun,
+  touchRun,
+  workingAgents,
+} from './lib/runs.mjs'
+
+// The Claude Code session this command runs in, and its process.
+const SESSION = process.env.CLAUDE_CODE_SESSION_ID || null
+const SESSION_PID = Number(process.env.CLAUDE_PID) || null
 
 const [command, ...rest] = process.argv.slice(2)
 const opt = (name) => {
@@ -173,10 +196,11 @@ function commitRunFile(path, slug, name, plain = `Save the ${slug} run's ${name}
 }
 
 /** What the running run has read so far, from its transcripts; 0 when they can't be read. */
-function spentSoFar() {
+function spentSoFar(slug) {
+  const session = readRun(slug)?.session ?? SESSION
   try {
     return JSON.parse(
-      execFileSync('node', [join(ROOT, 'scripts/loop/cost.mjs'), '--latest', '--peek'], {
+      execFileSync('node', [join(ROOT, 'scripts/loop/cost.mjs'), '--latest', '--peek', ...(session ? ['--session', session] : [])], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
       }),
@@ -186,7 +210,53 @@ function spentSoFar() {
   }
 }
 
-if (command === 'usage') out(spentSoFar())
+if (command === 'usage') out(spentSoFar(opt('slug')))
+
+/** A run's share as the workflow reads it. */
+const share = ({ slots, plan }) => ({
+  slots,
+  level: plan.level,
+  reason: plan.reason,
+  ...(plan.resumeAt ? { resumeAt: new Date(plan.resumeAt).toISOString() } : {}),
+})
+
+if (command === 'slots') {
+  const slug = opt('slug')
+  const want = Number(opt('want') ?? 1)
+  if (!readRun(slug)) out({ ok: false, reason: `No run named ${slug} is registered.` })
+  const config = loopConfig()
+  let answer = askForSlots(slug, want, config)
+  // A reset a few minutes away is waited for here, so the run goes on instead
+  // of pausing. An agent's command may take 10 minutes at most.
+  const until = Date.now() + 8 * 60_000
+  while (answer.slots === 0 && !isStopped(slug) && answer.plan.resumeAt < until) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000)
+    answer = askForSlots(slug, want, config)
+  }
+  out({ ok: true, stopped: isStopped(slug), ...share(answer) })
+}
+
+if (command === 'agents') {
+  const config = loopConfig()
+  const plan = currentPlan(config)
+  const working = workingAgents().filter((a) => a.role !== 'loop-runner')
+  out({
+    ok: true,
+    level: plan.level,
+    reason: plan.reason,
+    ...(plan.resumeAt ? { resumeAt: new Date(plan.resumeAt).toISOString() } : {}),
+    total: plan.size,
+    runs: activeRuns(config).map((r) => ({
+      slug: r.slug,
+      share: plan.shares[r.slug],
+      wants: r.want,
+      working: working.filter((a) => a.slug === r.slug).length,
+      thisSession: Boolean(SESSION) && r.session === SESSION,
+    })),
+    outsideRuns: plan.others,
+    room: plan.room,
+  })
+}
 
 if (command === 'worktree') {
   const config = loopConfig()
@@ -268,7 +338,7 @@ if (command === 'worktree') {
 if (command === 'start') {
   // The loop's own scripts must parse: a broken edit stops a run here, not at
   // teardown.
-  for (const file of ['run.mjs', 'guard.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs', 'deploy-checklist.mjs', 'lib/port.mjs']) {
+  for (const file of ['run.mjs', 'guard.mjs', 'context.mjs', 'cost.mjs', 'checks.mjs', 'ship.mjs', 'shoot.mjs', 'deploy-checklist.mjs', 'usage-line.mjs', 'lib/port.mjs', 'lib/runs.mjs', 'lib/merge-records.mjs']) {
     try {
       execFileSync('node', ['--check', join(ROOT, 'scripts/loop', file)], { stdio: 'pipe' })
     } catch (error) {
@@ -314,18 +384,18 @@ if (command === 'start') {
       ok: false,
       reason: `The loop runs on branch ${config.branchPrefix}${slug} in its own worktree, and this checkout is on "${branch}". Run node scripts/loop/run.mjs worktree --slug ${slug}, enter the path it prints, and start the workflow from there.`,
     })
-  const lock = readJson(RUN_LOCK, null)
-  if (lock && lock.run !== run) {
-    const age = (Date.now() - Date.parse(lock.heartbeat)) / 60000
-    if (age < config.abandonedLockMinutes)
-      out({
-        ok: false,
-        reason: `Run ${lock.run} (${lock.slug}) holds the loop, last heartbeat ${Math.round(age)} minutes ago. One run at a time: wait for it, or stop it with node scripts/loop/run.mjs stop.`,
-      })
-  }
-  const now = new Date().toISOString()
-  writeFileSync(RUN_LOCK, JSON.stringify({ run, slug, started: now, heartbeat: now }))
-  rmSync(STOP_FILE, { force: true })
+  const before = currentPlan(config)
+  if (before.level === 'stop')
+    out({
+      ok: false,
+      reason: `${before.reason} Runs pause until ${new Date(before.resumeAt).toISOString()}; start this one after that.`,
+      resumeAt: new Date(before.resumeAt).toISOString(),
+    })
+  const registered = registerRun(
+    { run, slug, session: SESSION, pid: SESSION_PID, max: Number(opt('max')) || config.agents.maxPerRun },
+    config,
+  )
+  if (registered.reason) out({ ok: false, reason: registered.reason })
   const state = readJson(statePath(slug), { tasks: {} })
   const done = Object.entries(state.tasks)
     .filter(([, t]) => t.status === 'done')
@@ -368,10 +438,8 @@ if (command === 'start') {
 }
 
 if (command === 'heartbeat') {
-  const lock = readJson(RUN_LOCK, null)
-  if (lock && lock.run === opt('run'))
-    writeFileSync(RUN_LOCK, JSON.stringify({ ...lock, heartbeat: new Date().toISOString() }))
-  out({ ok: true, stopped: existsSync(STOP_FILE) })
+  touchRun(opt('slug'))
+  out({ ok: true, stopped: isStopped(opt('slug')) })
 }
 
 if (command === 'state') {
@@ -400,8 +468,7 @@ if (command === 'state') {
   state.updated = new Date().toISOString()
   mkdirSync(join(RUNS_DIR, slug), { recursive: true })
   writeFileSync(path, JSON.stringify(state, null, 2) + '\n')
-  const lock = readJson(RUN_LOCK, null)
-  if (lock) writeFileSync(RUN_LOCK, JSON.stringify({ ...lock, heartbeat: new Date().toISOString() }))
+  touchRun(slug)
   // Committed here, so a push after a wave never finds state.json changed.
   // Every run without this reached the gates with no CI run.
   const commit = commitRunFile(path, slug, 'state')
@@ -409,8 +476,16 @@ if (command === 'state') {
     out({ ok: false, path: relative(ROOT, path), reason: `state.json was written but not committed: ${commit.reason}` })
   // The spend so far comes back with every save, so the loop checks its budget
   // after a wave without a separate usage call.
-  const { context = 0 } = spentSoFar()
-  out({ ok: true, path: relative(ROOT, path), committed: commit.committed, stopped: existsSync(STOP_FILE), context })
+  const { context = 0 } = spentSoFar(slug)
+  const live = readRun(slug)
+  out({
+    ok: true,
+    path: relative(ROOT, path),
+    committed: commit.committed,
+    stopped: isStopped(slug),
+    context,
+    ...(live ? share(askForSlots(slug, live.want ?? 1, loopConfig())) : {}),
+  })
 }
 
 if (command === 'save' && rest.includes('--proposals')) {
@@ -501,8 +576,14 @@ if (command === 'save') {
 }
 
 if (command === 'stop') {
-  writeFileSync(STOP_FILE, JSON.stringify({ at: new Date().toISOString(), reason: opt('reason') ?? '' }))
-  out({ ok: true, note: "Every subagent's next command will be refused. Run finish once they are idle." })
+  const runs = activeRuns(loopConfig()).map((r) => r.slug)
+  const all = rest.includes('--all')
+  const slug = opt('slug') ?? (runs.length === 1 ? runs[0] : undefined)
+  if (!all && !slug)
+    out({ ok: false, reason: runs.length ? `Several runs are working (${runs.join(', ')}). Pass --slug for one, or --all.` : 'No run is working. Pass --all to refuse every subagent anyway.' })
+  if (!all && !/^[\w.-]+$/.test(slug)) out({ ok: false, reason: 'Pass --slug with letters, digits, dots, dashes or underscores only.' })
+  stopRun(all ? null : slug, opt('reason') ?? '')
+  out({ ok: true, stopped: all ? 'every run' : slug, note: "Its agents' next commands will be refused. Run finish once they are idle." })
 }
 
 if (command === 'finish') {
@@ -512,7 +593,14 @@ if (command === 'finish') {
   // Processes the run's agents left behind: heavy commands whose nearest
   // Claude ancestor is this session's. A server the person started in their
   // own terminal, or another session's, is never touched.
-  const rows = execFileSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8' })
+  // A sandbox may refuse ps; the run still gives its place back below.
+  let listing = ''
+  try {
+    listing = execFileSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  } catch {
+    listing = ''
+  }
+  const rows = listing
     .split('\n')
     .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
     .filter(Boolean)
@@ -545,9 +633,8 @@ if (command === 'finish') {
   }
   const heavy = readJson(HEAVY_LOCK, null)
   if (heavy && !alive(heavy.pid)) rmSync(HEAVY_LOCK, { force: true })
-  const lock = readJson(RUN_LOCK, null)
-  if (lock && lock.run === run) rmSync(RUN_LOCK, { force: true })
-  rmSync(STOP_FILE, { force: true })
+  const session = readRun(slug)?.session ?? SESSION
+  endRun(slug, run)
   let cost = null
   try {
     cost = JSON.parse(
@@ -558,7 +645,7 @@ if (command === 'finish') {
           '--slug',
           slug,
           ...(opt('flow') ? ['--flow', opt('flow')] : []),
-          ...(opt('dir') ? ['--dir', opt('dir')] : ['--latest']),
+          ...(opt('dir') ? ['--dir', opt('dir')] : ['--latest', ...(session ? ['--session', session] : [])]),
         ],
         { encoding: 'utf8' },
       ),

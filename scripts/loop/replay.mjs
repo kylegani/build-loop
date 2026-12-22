@@ -122,6 +122,9 @@ export async function replay({ journal, args = {}, workflow, fill = 'stub' }) {
       return queue.shift()
     }
     filled.push(label)
+    // Runs recorded before several could work at once were never asked these,
+    // so the stub answers them: room for every agent, nothing new to take in.
+    if (/^control:(slots-|update)/.test(label)) return undefined
     return fill === 'none' ? { value: null } : undefined
   }
   const fullArgs = { ...argsFrom(entries, journal), ...args }

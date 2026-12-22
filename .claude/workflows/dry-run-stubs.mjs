@@ -51,6 +51,7 @@ export const finding = { severity: 'major', where: 'src/x.ts:4', problem: 'p', e
 export function stubs(behaviour = {}) {
   const state = { running: 0, peak: 0, calls: [], logs: [], prompts: {}, models: {} }
   let checksRun = 0
+  let slotsAsked = 0
   let ciRun = 0
   const rechecks = {}
   const garbled = new Set()
@@ -85,9 +86,23 @@ export function stubs(behaviour = {}) {
       if (behaviour.stateThrows) throw new Error('subagent completed without calling StructuredOutput')
       return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave), context: behaviour.spent ?? 0 })
     }
+    // behaviour.slots answers the nth question about how many agents may run;
+    // by default there is room for all of them.
+    if (l.startsWith('control:slots-')) {
+      slotsAsked += 1
+      state.wants = [...(state.wants ?? []), Number(prompt.match(/--want (\d+)/)?.[1])]
+      const answer = behaviour.slots?.(slotsAsked, state)
+      return stdout({ ok: true, stopped: false, level: 'grow', reason: 'r', slots: 99, ...(typeof answer === 'number' ? { slots: answer } : answer) })
+    }
+    // behaviour.update: what taking in the base branch answers, by label.
+    if (/^control:update/.test(l)) return stdout(behaviour.update?.(l) ?? { ok: true, updated: false })
     if (l === 'control:finish') return stdout({ ok: true, killed: [] })
     if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
     if (l.startsWith('control:checks')) {
+      if (behaviour.busy && checksRun < behaviour.busy) {
+        checksRun += 1
+        return stdout({ ok: false, busy: true, failures: [], note: 'the machine is busy' })
+      }
       checksRun += 1
       const failing = behaviour.checksFail === 'always' || (behaviour.checksFail === 'once' && checksRun === 1)
       return stdout(

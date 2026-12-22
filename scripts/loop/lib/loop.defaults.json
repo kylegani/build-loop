@@ -41,7 +41,19 @@
   "flowWhy": "How the Build, Verify and Fix stages work when a run passes no args.flow. \"waves\": a builder per task that can't run the heavy checks, an integrator per wave, a few fixers. \"owner\": one owner per task, in dependency order within each group of connected tasks, writes the tests first, runs the checks and commits; a fresh reviewer reads each group cold; one fixer. Both flows run the same four gates (tests, ui, access, words). Run both on real changes and compare tokens per merged change, CI passing first time, hand-backs and wall-clock time (cost.md and costs.json record the flow), then make the winner the default.",
 
   "maxParallel": 2,
-  "maxParallelWhy": "Agents at once. More than this runs through a usage allowance before any of them reports.",
+  "maxParallelWhy": "Agents one run starts with, and the most it uses while there is no usage reading. With a reading, agents (below) sets the number. args.maxParallel caps a run at that number whatever the reading.",
+  "agents": {
+    "maxRuns": 3,
+    "maxPerRun": 5,
+    "maxTotal": 8,
+    "unknownTotal": 4,
+    "changeMinutes": 5,
+    "freshMinutes": 10,
+    "fiveHour": { "slow": 80, "drain": 90, "stop": 95 },
+    "weekly": { "slow": 80, "drain": 90, "stop": 96 },
+    "holdLead": true
+  },
+  "agentsWhy": "How many agents all the runs in this repo may use together, from how close the account is to its 5-hour and weekly limits (scripts/loop/lib/runs.mjs). The total starts at unknownTotal, grows by one and halves, at most once every changeMinutes, and never passes maxTotal. slow, drain and stop are percentages used: slow halves the agents when the 5-hour window is on course to pass drain before it resets, or the week has passed slow; drain leaves each run one agent and winds down its newest; stop pauses every run and leaves the rest of the allowance to the owner. A reading older than freshMinutes counts as none. maxRuns runs work at once, because builds and browser tests still take the machine one at a time. holdLead refuses new agents in the main session past stop too.",
   "effort": "medium",
   "effortWhy": "Builders, integrators and gates at medium; the spec, fixers, reviewers and the approver at high.",
   "useAgentTypes": true,

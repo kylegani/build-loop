@@ -4,8 +4,11 @@
 // the build loop's rules for agents, so a run's instructions can't talk an
 // agent out of them:
 //
-//   - once a run is stopped (.loop/stop exists), every subagent's next
-//     command or write is refused, so agents wind down instead of retrying;
+//   - once a run is stopped (run.mjs stop), its agents' next command or
+//     write is refused, so they wind down instead of retrying;
+//   - near a usage limit the agents that have done the least are told to save
+//     and finish, get a few more commands to do it, and are then refused
+//     (lib/runs.mjs decides which);
 //   - a loop agent writes only inside the run's worktree and .loop/, and
 //     never the loop's own scripts, agent types, skills, settings, CI,
 //     loop.config.json or a keys file, whether with a write tool or from the
@@ -27,8 +30,11 @@
 // of its sight, so the operating system sandbox, a token scoped to one repo
 // and branch protection on GitHub hold the hard lines.
 //
-// The main session (no agent_id) is never blocked: the person and the lead
-// stay in control. Exit 2 with a message is how a hook refuses a tool call.
+// The main session (no agent_id) is never blocked, with one exception: past
+// the usage limit's stop it starts no new agents (agents.holdLead). The person
+// and the lead stay in control. Exit 2 with a message is how a hook refuses a
+// tool call. The same script answers the Stop and SubagentStop hooks, where
+// it only notes that the agent ended.
 //
 //   node scripts/loop/guard.mjs [role]    role from an agent file, else from agent_type
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
@@ -37,7 +43,6 @@ import { join } from 'node:path'
 import {
   LOOP_DIR,
   MAIN_ROOT,
-  STOP_FILE,
   forbiddenReason,
   invokesCommit,
   invokesHeavy,
@@ -47,6 +52,17 @@ import {
   shellWriteRefusal,
   writeRefusal,
 } from './lib/loop-config.mjs'
+import {
+  currentPlan,
+  exclusively,
+  forgetAgent,
+  isStopped,
+  runOfCall,
+  saveAgent,
+  seeAgent,
+  touchRun,
+  windDownReason,
+} from './lib/runs.mjs'
 
 const HEAVY_ROLES = new Set([
   'loop-owner',
@@ -80,17 +96,61 @@ function refuse(message) {
   process.exit(2)
 }
 
+if (call.hook_event_name === 'Stop' || call.hook_event_name === 'SubagentStop') {
+  forgetAgent(call.agent_id)
+  process.exit(0)
+}
+
+// The shared plan is a help, not a rule the run depends on: when its files
+// can't be read or written, the rules below still hold.
+const attempt = (fn) => {
+  try {
+    return fn()
+  } catch {
+    return null
+  }
+}
+const settings = loopConfig()
+
+if (['Agent', 'Task', 'Workflow'].includes(tool)) {
+  const plan = settings.agents.holdLead ? attempt(() => currentPlan(settings)) : null
+  if (plan?.level === 'stop')
+    refuse(
+      `No new agents now: ${plan.reason} The rest is left for the person. Runs can go on after ${new Date(plan.resumeAt).toLocaleString('en-GB')}. If they ask for this agent anyway, they can set agents.holdLead to false in .claude/workflows/loop.config.json.`,
+    )
+  process.exit(0)
+}
+
 if (!subagent && !loopRole) process.exit(0)
 
-if (existsSync(STOP_FILE))
+const run = attempt(() => runOfCall({ session: call.session_id, cwd: call.cwd }, settings))
+
+if (attempt(() => isStopped(run?.slug)))
   refuse(
-    "This build loop run was stopped (.loop/stop). Don't start anything new and don't retry: report what you have done and what is left, and finish.",
+    "This build loop run was stopped. Don't start anything new and don't retry: report what you have done and what is left, and finish.",
   )
+
+// Calls a wound-down agent still gets, to save its work and report.
+const LAST_CALLS = 8
+const agent = attempt(() => seeAgent({ id: call.agent_id, slug: run?.slug, session: call.session_id, role }))
+if (run?.heartbeat && Date.now() - Date.parse(run.heartbeat) > 60_000) attempt(() => exclusively(() => touchRun(run.slug)))
+if (agent?.windingDown) {
+  if (agent.callsLeft <= 0) refuse('Usage is nearly out and your last commands are spent. Report what you did and what is left now.')
+  attempt(() => saveAgent({ ...agent, callsLeft: agent.callsLeft - 1 }))
+} else if (agent) {
+  const reason = attempt(() => windDownReason(agent, settings))
+  if (reason) {
+    attempt(() => saveAgent({ ...agent, windingDown: true, callsLeft: LAST_CALLS }))
+    refuse(
+      `Wind down: ${reason} Start nothing new. You have ${LAST_CALLS} more commands to leave your files in a state another agent can carry on from${COMMIT_ROLES.has(role) ? ' and commit what works' : ''}. Then return your result with status "partial" where it has one, saying what you did and what is left. This is not a fault in your work.`,
+    )
+  }
+}
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 const ctx = () => ({
   cwd: call.cwd ?? process.cwd(),
-  worktree: runWorktree(),
+  worktree: runWorktree(run?.slug),
   mainRoot: MAIN_ROOT,
   loopDir: LOOP_DIR,
   home: homedir(),
@@ -112,7 +172,7 @@ if (/\b(until|while)\b[\s\S]*\bdo\b[\s\S]*\bsleep\b/.test(command))
   )
 
 if (!loopRole) process.exit(0)
-const config = loopConfig()
+const config = settings
 const name = role.slice(5)
 const where = ctx()
 

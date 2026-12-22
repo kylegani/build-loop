@@ -16,6 +16,8 @@
 //   node scripts/loop/cost.mjs --slug invoices --latest --flow owner   records the flow, to compare flows
 //   node scripts/loop/cost.mjs --slug invoices --dir <path>    a given transcript folder
 //   node scripts/loop/cost.mjs --latest --peek                 spend so far, nothing written
+// --session <id> looks only at that session's runs: with several runs working
+// at once, the newest folder of the project can be another run's.
 import {
   existsSync,
   mkdirSync,
@@ -44,9 +46,11 @@ function workflowDirs() {
   const projects = [...new Set([MAIN_ROOT, ROOT])]
     .map((root) => join(homedir(), '.claude', 'projects', root.replace(/[/.]/g, '-')))
     .filter((project) => existsSync(project))
+  const only = arg('session')
   const dirs = []
   for (const project of projects)
     for (const session of readdirSync(project)) {
+      if (only && session !== only) continue
       const workflows = join(project, session, 'subagents', 'workflows')
       if (!existsSync(workflows)) continue
       for (const run of readdirSync(workflows)) {

@@ -27,7 +27,8 @@ export function testEnv(extra = {}) {
     GIT_COMMITTER_EMAIL: 'loop-test@example.com',
     ...extra,
   }
-  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'LOOP_HEAVY_LOCK_PARENT']) delete env[key]
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'LOOP_HEAVY_LOCK_PARENT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID'])
+    if (!(key in extra)) delete env[key]
   return env
 }
 
