@@ -85,14 +85,16 @@ Rules live in the agent types and the guard hook (`scripts/loop/guard.mjs`), whi
 
   | Level | When | What happens |
   | --- | --- | --- |
-  | unknown | no reading in the last `freshMinutes` | `maxParallel` agents a run at first, `unknownTotal` in all |
+  | unknown | no reading has changed for `freshMinutes` | at most `maxParallel` agents a run, `unknownTotal` in all |
   | grow | room to spare | one more agent every `changeMinutes`, up to `maxTotal`, when a run has work for it |
-  | hold | on course to come close | no change |
-  | slow | on course to pass `drain` before the 5-hour reset, or the week past `slow` | half as many |
+  | hold | on course to come close, or too soon after a change to tell | no change |
+  | slow | on course to pass `drain` before the 5-hour reset | half as many |
   | drain | past `drain` | one agent a run; the newest others are told to save and finish |
   | stop | past `stop` | every agent but those that save work is told to finish; runs commit, save and end with `paused` |
 
-  A wave asks for its share when it starts and each time an agent ends with tasks waiting. A smaller share never cuts an agent off: the guard hook winds agents down only at drain and stop, and each gets 8 more commands to save its work. If the account does reach a limit, Claude Code itself holds the workflow and goes on after the reset, while the session stays open.
+  Past the weekly `slow` at most half of `maxTotal` work, whatever the level. Drain and stop hold until the reset, however old the reading.
+
+  A wave asks for its share when it starts and each time an agent ends with tasks waiting. A smaller share never cuts an agent off: the guard hook winds agents down only at drain and stop, and each gets 8 more commands to save its work. A gate, review or spec that was wound down is run once more or counts as no result, never as a pass. If the account does reach a limit, Claude Code itself holds the workflow and goes on after the reset, while the session stays open.
 - **Where the reading comes from.** Claude Code gives the percentages to the status line only, so `scripts/loop/usage-line.mjs` is the project's status line and saves them. Agents in every session and project use the same allowance, so work elsewhere shows up in the percentages.
 - **Taking in the base branch.** Other runs merge while one works. The branch takes in the base branch before its checks, and again before the approver merges, with checks and CI run again when something came in. A conflict, or two migrations with one number, goes to a fixer once and then to the owner. The loop's own records join by themselves. `ship.mjs merge` refuses a branch that lacks something merged since.
 - **One heavy process at a time.** The check script and screenshots take the heavy lock, whichever run they belong to. A check that finds it held waits its turn, and waiting is never reported as a failure. A project can take it in its own e2e runner too (see the README).

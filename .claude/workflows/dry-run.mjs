@@ -1391,6 +1391,52 @@ const six = ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => task(id, { ui: false, are
   check('the owner flow asks between tasks and pauses there', r.calls.includes('own:a') && !r.calls.includes('own:b') && Boolean(r.out.paused))
 }
 
+{
+  const cut = { pass: false, findings: [], summary: 'most of the diff unread', woundDown: true }
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { gates: { 'gate:access': cut, 'gate:access-again': cut } })
+  const gate = r.out.gates.find((g) => g.gate === 'access')
+  check('a gate wound down twice never counts as passed, and nothing merges', !gate.pass && gate.noResult && !r.calls.includes('approve') && Boolean(handback(r)))
+  const once = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { gates: { 'gate:access': cut } })
+  check('a gate wound down once is run again whole', once.calls.includes('gate:access-again') && once.out.gates.every((g) => g.pass) && once.calls.includes('approve'))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { failGate: 'gate:access', recheck: (l) => ({ gate: l, pass: true, summary: 's', findings: [], woundDown: true }) },
+  )
+  check('a recheck cut short never counts its findings as fixed', r.out.gates.some((g) => g.gate === 'access' && !g.pass))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { slots: () => ({ slots: 0, level: 'stop', reason: 'r' }) })
+  check('a pause at the gates hands the tasks back too, and approves nothing', r.out.paused && r.out.taskGraph?.length === 1 && !r.calls.some((c) => /^approve|handback/.test(c)))
+}
+{
+  let tries = 0
+  const a = () => built('a', ++tries < 4 ? { status: 'partial', notes: 'n', woundDown: true } : {})
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { build: { a } })
+  check('being wound down is no strike against a task', tries === 4 && r.out.notDone.length === 0)
+  let ends = 0
+  const never = () => ((ends += 1), built('a', { status: 'partial', notes: 'n', woundDown: true }))
+  const stuck = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { build: { a: never } })
+  check('but it cannot go round for ever', ends === 5 && stuck.out.notDone.length === 1)
+}
+{
+  const r = await runLoop({ goal: 'g' }, { spec: () => ({ specPath: 's', decisions: [], tasks: [], woundDown: true }), slots: () => ({ slots: 0, reason: 'r' }) })
+  check('a spec cut short is never built from; the run pauses', !r.error && r.out.paused && !r.calls.some((c) => c.startsWith('build:')))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['audit'] }, { failGate: 'audit:scale', slots: (n) => (n === 1 ? 1 : { slots: 0, reason: 'r' }) })
+  check('a paused audit keeps what it found', r.out.paused && r.out.auditFindings?.length === 1 && !r.calls.includes('audit:plan'))
+}
+{
+  const conflict = { ok: false, stage: 'conflict', reason: 'x conflicts' }
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { update: (l) => (l === 'control:update' ? conflict : { ok: true }), fixer: (l) => (l === 'fix:update' ? { fixed: [], notFixed: ['which wins?'], changedFiles: [] } : undefined) },
+  )
+  check('a choice between two changes goes to the owner', r.out.decisions.some((d) => /which wins\?/.test(d)))
+}
+
 // --- Beside other runs ---
 {
   const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { busy: 3 })

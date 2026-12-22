@@ -468,7 +468,7 @@ if (command === 'state') {
   state.updated = new Date().toISOString()
   mkdirSync(join(RUNS_DIR, slug), { recursive: true })
   writeFileSync(path, JSON.stringify(state, null, 2) + '\n')
-  touchRun(slug)
+  touchRun(slug, { want: 1 })
   // Committed here, so a push after a wave never finds state.json changed.
   // Every run without this reached the gates with no CI run.
   const commit = commitRunFile(path, slug, 'state')
@@ -484,7 +484,7 @@ if (command === 'state') {
     committed: commit.committed,
     stopped: isStopped(slug),
     context,
-    ...(live ? share(askForSlots(slug, live.want ?? 1, loopConfig())) : {}),
+    ...(live ? share(askForSlots(slug, 1, loopConfig())) : {}),
   })
 }
 
@@ -653,6 +653,19 @@ if (command === 'finish') {
   } catch (error) {
     cost = { error: String(error.message).slice(0, 200) }
   }
+  // Committed like the state, so the next start of this slug finds a clean
+  // worktree: ship.mjs update refuses one that isn't.
+  let branch = ''
+  try {
+    branch = git(['rev-parse', '--abbrev-ref', 'HEAD'])
+  } catch {
+    branch = ''
+  }
+  if (slug && branch === `${config.branchPrefix}${slug}`)
+    for (const path of [join(RUNS_DIR, slug, 'cost.md'), COSTS_FILE]) {
+      const commit = existsSync(path) ? commitRunFile(path, slug, 'cost report') : {}
+      if (commit.reason) cost = { ...cost, uncommitted: commit.reason }
+    }
   out({ ok: true, killed, cost })
 }
 

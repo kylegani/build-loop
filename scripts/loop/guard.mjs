@@ -132,7 +132,10 @@ if (attempt(() => isStopped(run?.slug)))
 
 // Calls a wound-down agent still gets, to save its work and report.
 const LAST_CALLS = 8
-const agent = attempt(() => seeAgent({ id: call.agent_id, slug: run?.slug, session: call.session_id, role }))
+// A loop agent's own file and the settings both wire this hook, so it runs
+// twice for each of its calls. The one that names the role keeps the count.
+const counts = Boolean(process.argv[2]) || !loopRole
+const agent = counts && attempt(() => seeAgent({ id: call.agent_id, slug: run?.slug, session: call.session_id, role }))
 if (run?.heartbeat && Date.now() - Date.parse(run.heartbeat) > 60_000) attempt(() => exclusively(() => touchRun(run.slug)))
 if (agent?.windingDown) {
   if (agent.callsLeft <= 0) refuse('Usage is nearly out and your last commands are spent. Report what you did and what is left now.')
@@ -142,7 +145,7 @@ if (agent?.windingDown) {
   if (reason) {
     attempt(() => saveAgent({ ...agent, windingDown: true, callsLeft: LAST_CALLS }))
     refuse(
-      `Wind down: ${reason} Start nothing new. You have ${LAST_CALLS} more commands to leave your files in a state another agent can carry on from${COMMIT_ROLES.has(role) ? ' and commit what works' : ''}. Then return your result with status "partial" where it has one, saying what you did and what is left. This is not a fault in your work.`,
+      `Wind down: ${reason} Start nothing new. You have ${LAST_CALLS} more commands to leave your files in a state another agent can carry on from${COMMIT_ROLES.has(role) ? ' and commit what works' : ''}. Then return your result with woundDown set to true, and status "partial" where it has one, saying what you did and what is left. This is not a fault in your work.`,
     )
   }
 }

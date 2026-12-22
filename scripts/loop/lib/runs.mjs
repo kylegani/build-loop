@@ -14,7 +14,7 @@
 //
 // Claude Code gives the percentages to the status line only, so that is where
 // they come from. Without a fresh reading the plan is a fixed, small number.
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, sep } from 'node:path'
 import { claimLock, releaseLock } from './heavy-lock.mjs'
 import { LOOP_DIR, RUN_LOCK, STOP_FILE, WORKTREES_DIR, alive } from './loop-config.mjs'
@@ -197,101 +197,126 @@ export const forgetAgent = (id) => plainId(id) && rmSync(agentFile(id), { force:
 
 const WINDOWS = ['five_hour', 'seven_day']
 const SAMPLE_MS = 30 * MINUTE
+const sameReset = (a, b) => Math.abs(a - b) < 5 * MINUTE
 
 /**
- * Adds one session's reading (the status line's rate_limits) to what is
- * known. Each session holds the numbers from its own last answer, so an idle
- * one repeats an old number: within one window usage only rises, so the
- * highest wins, and a window that ends later replaces an earlier one.
+ * Adds one session's reading (the status line's rate_limits) to what is known.
+ * Each session repeats the numbers from its own last answer, so an idle one
+ * shows an old number for hours. Only a reading that changed is news: per
+ * window, the session whose reading changed last is the one believed, up or
+ * down (a limit can be reset or raised early).
  */
-export function mergeUsage(known, limits, now = Date.now()) {
-  const next = { at: known?.at ?? 0, windows: { ...(known?.windows ?? {}) } }
+export function mergeUsage(known, limits, now = Date.now(), session = 'one') {
+  const windows = { ...(known?.windows ?? {}) }
   for (const name of WINDOWS) {
-    const used = Number(limits?.[name]?.used_percentage)
-    const resetsAt = Number(limits?.[name]?.resets_at) * 1000
-    if (limits?.[name]?.used_percentage == null || !Number.isFinite(used) || !(resetsAt > now)) continue
-    const before = next.windows[name]
-    next.at = now
-    // The reset time can differ by seconds between answers.
-    const same = before && Math.abs(before.resetsAt - resetsAt) < 5 * MINUTE
-    if (before && !same && resetsAt < before.resetsAt) continue
-    const top = same ? Math.max(before.used, used) : used
-    const samples = (same ? before.samples : []).filter(([t]) => now - t < SAMPLE_MS)
+    const given = limits?.[name]
+    const used = Number(given?.used_percentage)
+    const resetsAt = Number(given?.resets_at) * 1000
+    if (given?.used_percentage == null || !Number.isFinite(used) || !(resetsAt > now)) continue
+    const readings = Object.fromEntries(Object.entries(windows[name] ?? {}).filter(([, r]) => r.resetsAt > now))
+    const before = readings[session]
+    const same = before && sameReset(before.resetsAt, resetsAt)
+    const news = !same || before.used !== used
+    // A fall within a window means the limit changed, so the old pace is over.
+    const samples = same && used >= before.used ? before.samples.filter(([t]) => now - t < SAMPLE_MS) : []
     const last = samples.at(-1)
-    if (!last || last[1] !== top || now - last[0] >= MINUTE) samples.push([now, top])
-    next.windows[name] = { used: top, resetsAt: same ? before.resetsAt : resetsAt, samples }
+    if (!last || news || now - last[0] >= MINUTE) samples.push([now, used])
+    readings[session] = { used, resetsAt: same ? before.resetsAt : resetsAt, changed: news ? now : before.changed, samples }
+    windows[name] = readings
   }
-  return next
+  return { windows }
 }
 
-/** Percentage points a window rises per minute, or null before 5 minutes of readings. */
-export function risePerMinute(window, now = Date.now()) {
-  const samples = window.samples.filter(([t]) => now - t < SAMPLE_MS)
-  if (!samples.length || now - samples[0][0] < 5 * MINUTE) return null
-  return Math.max(0, (window.used - samples[0][1]) / ((now - samples[0][0]) / MINUTE))
+/** The believed reading of each window that has not reset yet, by name. */
+export function believed(usage, now = Date.now()) {
+  const out = {}
+  for (const name of WINDOWS) {
+    const readings = Object.values(usage?.windows?.[name] ?? {}).filter((r) => r?.resetsAt > now && Array.isArray(r.samples))
+    if (readings.length) out[name] = readings.reduce((a, b) => (b.changed > a.changed ? b : a))
+  }
+  return out
+}
+
+/**
+ * Percentage points a window rises per minute, counted from `since` (when the
+ * number of agents last changed), so one fast spell is never counted twice.
+ * Null before 8 minutes of readings. Half a point is taken off, because the
+ * percentages may come as whole numbers.
+ */
+export function risePerMinute(reading, now = Date.now(), since = 0) {
+  const samples = reading.samples.filter(([t]) => now - t < SAMPLE_MS)
+  const first = samples.filter(([t]) => t <= since).at(-1) ?? samples[0]
+  if (!first) return null
+  const minutes = (now - Math.max(first[0], since)) / MINUTE
+  return minutes < 8 ? null : Math.max(0, reading.used - first[1] - 0.5) / minutes
 }
 
 /**
  * How careful to be, from the usage alone:
- *   unknown  no fresh reading: a fixed, small number of agents
+ *   unknown  no news for a while: a fixed, small number of agents
  *   grow     room to spare: one more agent at a time
- *   hold     on course to come close: no more, no fewer
- *   slow     on course to run out before the reset: half as many
+ *   hold     on course to come close, or too early to tell: no change
+ *   slow     on course to run out before the 5-hour reset: half as many
  *   drain    close: one agent per run, the newest wind down
  *   stop     nearly out: every run saves and pauses until resumeAt
+ * `half` is set past the weekly slow mark: at most half of maxTotal, whatever
+ * the level.
  */
-export function usageLevel(usage, settings, now = Date.now()) {
-  const known = Object.entries(usage?.windows ?? {})
-  if (!known.length || now - usage.at > settings.freshMinutes * MINUTE)
-    return { level: 'unknown', reason: 'No usage reading in the last few minutes (the status line gives it).' }
-  const ORDER = ['grow', 'hold', 'slow', 'drain', 'stop']
-  let worst = { level: 'grow', reason: 'Usage has room.' }
-  const raise = (level, reason, resetsAt) => {
-    if (level === 'stop' && worst.level === 'stop') worst.resumeAt = Math.max(worst.resumeAt, resetsAt)
-    else if (ORDER.indexOf(level) > ORDER.indexOf(worst.level)) worst = { level, reason, ...(level === 'stop' ? { resumeAt: resetsAt } : {}) }
-  }
-  for (const [name, w] of known) {
-    if (w.resetsAt <= now) continue
-    const label = name === 'five_hour' ? '5-hour' : 'weekly'
-    const limits = settings[name === 'five_hour' ? 'fiveHour' : 'weekly']
-    const used = `${Math.round(w.used)}% of the ${label} limit is used`
-    if (w.used >= limits.stop) raise('stop', `${used}.`, w.resetsAt)
-    else if (w.used >= limits.drain) raise('drain', `${used}.`)
-    else if (name === 'five_hour') {
-      const rise = risePerMinute(w, now)
-      // Where the window ends at this pace. A half hour's pace says nothing
-      // about a week, so the weekly window goes by what is used alone.
-      const end = rise === null ? null : w.used + rise * ((w.resetsAt - now) / MINUTE)
-      if (end !== null && end > limits.drain) raise('slow', `${used}, and at this pace it runs out before the reset.`)
-      else if (end === null ? w.used >= limits.slow : end > limits.slow) raise('hold', `${used}.`)
-    } else if (w.used >= limits.slow) raise('slow', `${used}.`)
-  }
-  return worst
+export function usageLevel(usage, settings, now = Date.now(), since = 0) {
+  const windows = believed(usage, now)
+  const { five_hour: hours, seven_day: week } = windows
+  const said = (r, label) => `${Math.round(r.used)}% of the ${label} limit is used`
+  const both = [
+    [hours, settings.fiveHour, '5-hour'],
+    [week, settings.weekly, 'weekly'],
+  ].filter(([r]) => r)
+  // These two hold until the reset however old the reading is: without news,
+  // usage has not gone down.
+  const out = both.filter(([r, l]) => r.used >= l.stop)
+  if (out.length)
+    return { level: 'stop', reason: `${out.map(([r, , label]) => said(r, label)).join(' and ')}.`, resumeAt: Math.max(...out.map(([r]) => r.resetsAt)) }
+  const close = both.filter(([r, l]) => r.used >= l.drain)
+  if (close.length) return { level: 'drain', reason: `${close.map(([r, , label]) => said(r, label)).join(' and ')}.` }
+
+  const half = Boolean(week && week.used >= settings.weekly.slow)
+  const also = half ? { half } : {}
+  const news = Math.max(0, ...both.map(([r]) => r.changed))
+  if (now - news > settings.freshMinutes * MINUTE)
+    return { level: 'unknown', reason: 'No new usage reading for a while (the status line gives it).', ...also }
+  const weekly = half ? ` ${said(week, 'weekly')}, so at most half the agents work.` : ''
+  if (!hours) return { level: 'grow', reason: `Usage has room.${weekly}`, ...also }
+  const { slow, drain } = settings.fiveHour
+  const rise = risePerMinute(hours, now, since)
+  if (rise === null)
+    // No pace yet since the last change. Growing blind is safe only early on.
+    return { level: hours.used < slow / 2 && !since ? 'grow' : 'hold', reason: `${said(hours, '5-hour')}.${weekly}`, ...also }
+  const end = hours.used + rise * ((hours.resetsAt - now) / MINUTE)
+  if (end > drain) return { level: 'slow', reason: `${said(hours, '5-hour')}, and at this pace it runs out before the reset.${weekly}`, ...also }
+  return { level: end > slow ? 'hold' : 'grow', reason: `${said(hours, '5-hour')}.${weekly}`, ...also }
 }
 
 // --- The plan ------------------------------------------------------------------
 
 /**
  * How many agents all the runs may use together, from the number they had. It
- * grows by one and halves, at most once per settings.changeMinutes, so a cut
- * shows in the readings before the next one. Every run keeps one agent until
- * usage is nearly out.
+ * grows by one and halves, at most once per settings.changeMinutes. Every run
+ * keeps one agent until usage is nearly out.
  */
-export function nextPool(before, level, { runs, want, settings, now = Date.now() }) {
+export function nextPool(before, verdict, { runs, want, settings, now = Date.now() }) {
   const floor = Math.max(1, runs)
-  const clamp = (n) => Math.min(settings.maxTotal, Math.max(floor, n))
-  const start = clamp(settings.unknownTotal)
-  const pool = before ? clamp(before.size) : start
-  const due = !before || now - before.changed >= settings.changeMinutes * MINUTE
+  const most = verdict.half ? Math.ceil(settings.maxTotal / 2) : settings.maxTotal
+  const clamp = (n) => Math.max(floor, Math.min(most, n))
   const set = (size) => ({ size, changed: size === before?.size ? before.changed : now })
-  if (level === 'stop') return { size: 0, changed: now }
-  if (level === 'drain') return set(floor)
-  if (level === 'unknown') return set(Math.min(pool, start))
-  if (before?.size === 0) return set(start)
-  if (!due) return { size: pool, changed: before.changed }
-  if (level === 'slow') return set(clamp(Math.floor(pool / 2)))
-  if (level === 'grow' && want > pool) return set(clamp(pool + 1))
-  return { size: pool, changed: before?.changed ?? now }
+  const start = clamp(settings.unknownTotal)
+  if (verdict.level === 'stop') return set(0)
+  if (verdict.level === 'drain') return set(floor)
+  if (!before || before.size === 0) return set(start)
+  const pool = clamp(before.size)
+  const due = now - before.changed >= settings.changeMinutes * MINUTE
+  if (verdict.level === 'unknown') return set(pool > start || due ? start : pool)
+  if (due && verdict.level === 'slow') return set(clamp(Math.floor(pool / 2)))
+  if (due && verdict.level === 'grow' && want > pool) return set(clamp(pool + 1))
+  return set(pool)
 }
 
 /** Splits the pool: one agent each, oldest run first, then one more at a time to runs that can use it. */
@@ -320,11 +345,15 @@ export function shares(size, runs) {
  */
 export function currentPlan(config, { save = false, now = Date.now() } = {}) {
   const settings = config.agents
-  const runs = activeRuns(config, now)
-  const verdict = usageLevel(readJson(USAGE_FILE), settings, now)
+  const before = readJson(POOL_FILE)
+  const known = Number.isInteger(before?.size) && Number.isFinite(before?.changed) ? before : null
+  const verdict = usageLevel(readJson(USAGE_FILE), settings, now, known?.changed)
+  // Without a reading a run keeps to the number it starts with.
+  const cap = verdict.level === 'unknown' ? config.maxParallel : Infinity
+  const runs = activeRuns(config, now).map((r) => ({ ...r, max: Math.max(1, Math.min(r.max ?? Infinity, cap)) }))
   const others = workingAgents(now).filter((a) => !a.slug).length
   const want = runs.reduce((n, r) => n + Math.max(1, Math.min(r.want ?? 1, r.max ?? Infinity)), 0) + others
-  const pool = nextPool(readJson(POOL_FILE), verdict.level, { runs: runs.length, want, settings, now })
+  const pool = nextPool(known, verdict, { runs: runs.length, want, settings, now })
   if (save) writeJson(POOL_FILE, pool)
   const forRuns = pool.size === 0 ? 0 : Math.max(runs.length, pool.size - others)
   const split = shares(forRuns, runs)
@@ -350,7 +379,7 @@ const KEEP = new Set(['loop-runner', 'loop-integrator', 'loop-approver', 'loop-r
  * because they have the least to lose.
  */
 export function windDownReason(agent, config, now = Date.now()) {
-  if (KEEP.has(agent.role)) return null
+  if (KEEP.has(agent.role) || (!agent.slug && !config.agents.holdLead)) return null
   const plan = currentPlan(config, { now })
   if (plan.level === 'stop') return plan.reason
   if (plan.level !== 'drain' || !agent.slug) return null

@@ -9,7 +9,7 @@
 //                                   { ok: false, stage, reason, pushed } where stage is
 //                                   "setup", "dirty", "push" or "pull-request"
 //   update   --slug s               take in what other work merged into the base branch since.
-//                                   { ok: true, updated } or { ok: false, stage, reason } where
+//                                   { ok: true, updated } (true too while the pushed branch lacks it) or { ok: false, stage, reason } where
 //                                   stage is "setup", "dirty", "conflict" or "migrations"
 //   ci       --slug s               the pull request's checks: pending, pass or fail
 //   matrix   --projects '["a"]'     which of these test suites CI never runs (ci.planCommand, else ci.workflowFile)
@@ -25,6 +25,7 @@ import { basename, join } from 'node:path'
 import { claimLock, releaseLock } from './lib/heavy-lock.mjs'
 import { LOOP_DIR, ROOT, WORKTREES_DIR, loopConfig } from './lib/loop-config.mjs'
 import { RECORDS } from './lib/merge-records.mjs'
+import { touchRun } from './lib/runs.mjs'
 
 const [command, ...rest] = process.argv.slice(2)
 const opt = (name) => {
@@ -83,6 +84,8 @@ if (command === 'update') {
   if (!slug) fail('Pass --slug.', { stage: 'setup' })
   const head = sh('git', ['rev-parse', '--abbrev-ref', 'HEAD']).stdout
   if (head !== branch) fail(`This checkout is on ${head}, not ${branch}.`, { stage: 'setup' })
+  // A merge someone began here and never finished: start it again from the top.
+  if (sh('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status === 0) sh('git', ['merge', '--abort'])
   const dirty = sh('git', ['status', '--porcelain']).stdout
   if (dirty) fail(`The worktree has uncommitted changes; commit them first:\n${dirty.slice(0, 500)}`, { stage: 'dirty' })
   const unfetched = fetchBase()
@@ -103,7 +106,12 @@ if (command === 'update') {
   const settled = (updated) => {
     const reason = clash()
     if (reason) fail(reason, { stage: 'migrations', updated })
-    out({ ok: true, updated, sha: sh('git', ['rev-parse', 'HEAD']).stdout })
+    // The answer to an earlier call can be lost on its way back, so say what
+    // still has to be checked and pushed, not only what this call did.
+    const pushed = `origin/${branch}`
+    const known = sh('git', ['rev-parse', '-q', '--verify', pushed]).status === 0
+    const waiting = known && sh('git', ['merge-base', '--is-ancestor', ref, pushed]).status !== 0
+    out({ ok: true, updated: updated || waiting, sha: sh('git', ['rev-parse', 'HEAD']).stdout })
   }
   if (inHead(ref)) settled(false)
 
@@ -182,6 +190,8 @@ if (command === 'ci') {
   if (!pr) fail(`No open pull request from ${branch} into ${BASE}.`)
   const started = Date.now()
   for (;;) {
+    // CI can outlast abandonedLockMinutes, and waiting needs no agents.
+    touchRun(slug, { want: 1 })
     // gh exits non-zero while checks fail or are pending; its stdout still holds them.
     const r = sh('gh', ['pr', 'checks', String(pr.number), '--json', 'name,state,bucket,link'])
     let checks = []
@@ -280,8 +290,13 @@ if (command === 'merge') {
   process.on('exit', () => releaseLock(lock))
   const unfetched = fetchBase()
   if (unfetched) fail(unfetched)
-  const missed = lines(sh('git', ['diff', '--name-only', `HEAD...origin/${BASE}`]).stdout).filter((f) => !f.startsWith('docs/build-loop/'))
-  if (!inHead(`origin/${BASE}`) && missed.length)
+  // GitHub merges the pushed commit, so that is the one that must hold the base.
+  const pushed = pr.headRefOid
+  if (sh('git', ['cat-file', '-e', `${pushed}^{commit}`]).status !== 0) sh('git', ['fetch', 'origin', branch, '--quiet'])
+  if (sh('git', ['cat-file', '-e', `${pushed}^{commit}`]).status !== 0) fail(`The pull request's commit ${pushed} could not be fetched, so what it holds is unknown.`)
+  const holds = sh('git', ['merge-base', '--is-ancestor', `origin/${BASE}`, pushed]).status === 0
+  const missed = lines(sh('git', ['diff', '--name-only', `${pushed}...origin/${BASE}`]).stdout).filter((f) => !f.startsWith('docs/build-loop/'))
+  if (!holds && missed.length)
     fail(
       `${BASE} moved after this branch was checked (${missed.slice(0, 5).join(', ')}${missed.length > 5 ? ` and ${missed.length - 5} more` : ''}), so the two have never been tested together. Hand back, or run the loop's verify again.`,
       { behind: true },

@@ -393,9 +393,15 @@ const TASK = {
   },
   required: ['id', 'title', 'brief', 'files', 'dependsOn', 'areas', 'acceptance', 'ui', 'readiness'],
 }
+// Set by an agent the guard told to finish early, near a usage limit.
+const WOUND_DOWN = {
+  type: 'boolean',
+  description: 'true only when a hook told you to wind down before your work was finished',
+}
 const SPEC = {
   type: 'object',
   properties: {
+    woundDown: WOUND_DOWN,
     specPath: { type: 'string' },
     decisions: { type: 'array', items: { type: 'string' } },
     forOwner: { type: 'array', items: { type: 'string' } },
@@ -433,6 +439,7 @@ const RESEARCH = {
 const BUILD = {
   type: 'object',
   properties: {
+    woundDown: WOUND_DOWN,
     id: { type: 'string' },
     status: {
       type: 'string',
@@ -474,6 +481,7 @@ const FINDING = {
 const GATE = {
   type: 'object',
   properties: {
+    woundDown: WOUND_DOWN,
     gate: { type: 'string' },
     pass: { type: 'boolean' },
     summary: { type: 'string' },
@@ -639,6 +647,19 @@ const runFixer = async (prompt, opts) => {
   ).catch(() => null)
 }
 
+// For work that is only worth having whole: a review or a spec cut short near a
+// usage limit reads like a finished one that found nothing. It is run once
+// more when there is room, and counts as no result when it is cut short again.
+const runWhole = async (role, prompt, opts) => {
+  const first = await run(role, prompt, opts)
+  if (!first || !first.woundDown) return first
+  log(`${opts.label} was wound down before it finished.`)
+  await askSlots(1, opts.phase)
+  if (stopped) return null
+  const second = await run(role, prompt, { ...opts, label: `${opts.label}-again` })
+  return second && !second.woundDown ? second : null
+}
+
 // Asks how many agents this run may use now, of the `want` it has work for.
 // When the answer can't be read the last number stays, never more.
 const askSlots = async (want, phaseName) => {
@@ -742,6 +763,7 @@ const result = {
   paused: null,
 }
 let stopped = false
+let allTasks = []
 let approval = null
 
 // A gate passes when it has no blocker, no major and no untested acceptance
@@ -782,10 +804,11 @@ const takeBase = async (label) => {
   if (first.ok) return { updated: Boolean(first.updated) }
   if (!['conflict', 'migrations'].includes(first.stage)) return { reason: `${BASE} could not be taken in: ${first.reason || 'no reason given'}` }
   log(`Taking in ${BASE}: ${first.reason}`)
-  await runFixer(
+  const fix = await runFixer(
     `Another change merged into ${BASE} while this one was built. ${first.reason}\n\n${first.stage === 'conflict' ? `Run \`git merge --no-ff origin/${BASE}\` and resolve every conflict so both changes keep working: read what the other change was for (\`git log -p HEAD..origin/${BASE} -- <file>\`) before you choose. In docs/build-loop/ keep both sides' entries. ` : ''}The other change is merged and may have run, so its migrations stay exactly as they are; this branch's unmerged migration takes the next free number, made again with the project's own command. Run \`node scripts/loop/checks.mjs --base ${DIFF_BASE}\`, then commit as ${COMMIT_FORM}${TRAILER}. If the two changes want different behaviour in one place, don't choose: put it in notFixed as a decision for ${OWNER}, and run \`git merge --abort\`.`,
     { label: `fix:${label}`, phase: 'Checks', schema: FIX },
   )
+  for (const d of (fix && fix.notFixed) || []) result.decisions.push(`${d} (from taking in ${BASE})`)
   const again = await update(`${label}-again`)
   return again.ok ? { updated: true } : { reason: `${BASE} could not be taken in: ${again.reason || first.reason}` }
 }
@@ -842,7 +865,7 @@ try {
       ],
     ]
     const found = await pool(LENSES, ([lens, scope]) =>
-      run(
+      runWhole(
         'reviewer',
         `Audit the whole repository, not a diff, through the "${lens}" lens, against ${CONFIG.readiness}: ${scope} Report every rule that does not hold, with evidence. Name the rules you checked and found holding in the summary.`,
         { label: `audit:${lens}`, phase: 'Audit', schema: GATE },
@@ -850,7 +873,9 @@ try {
     )
     const findings = found.filter((g) => g && started(g)).flatMap((g) => g.findings.map((f) => ({ ...f, lens: g.gate })))
     log(`Audit: ${findings.length} findings`)
-    const plan = stopped ? null : await run(
+    // A pause here keeps the lenses' findings: the next start would pay for them again.
+    if (stopped) result.auditFindings = findings
+    const plan = stopped ? null : await runWhole(
       'spec',
       `Turn these readiness audit findings into a task graph that fixes them, following the change-spec skill. Group findings into tasks by the files they touch; every task's files are disjoint from any task that could run beside it. Write it to ${RUN_DIR}/audit.md with the findings table.\n\nFindings:\n${findings.map((f) => `- [${f.severity}, ${f.lens}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}`,
       { label: 'audit:plan', phase: 'Audit', schema: SPEC },
@@ -867,24 +892,25 @@ try {
   let tasks = A.tasks || null
   if (!tasks && has('spec')) {
     phase('Spec')
-    const spec = await run(
+    const spec = await runWhole(
       'spec',
       `Use the change-spec skill. Write the spec to ${SPEC_PATH} and return the task graph. Also write the same task graph, exactly the JSON array of tasks you return, to ${TASKS_PATH}, so a later run can build it without the spec stage. Every task answers the readiness questions in \`readiness\` (and, for a migration, what happens to existing data), names its areas${AREAS.length ? ` (${AREAS.join(', ')})` : ''} and any extra doc sections, lists at most two research questions, for what the repo's own docs don't settle and a builder would otherwise guess, sets designRisk for a new screen or a redesign, names the screens that show it, and owns files disjoint from any task that could run beside it. Decisions only ${OWNER} can make go in forOwner, each with your recommended answer: every choice the goal leaves open and every conflict between the project's rules and its design sources. The run stops after research until ${OWNER} answers them, so list them all now, and leave out any that the decisions ${OWNER} already made settle.${LESSONS ? `\n\nLessons from earlier runs:\n${LESSONS}` : ''}`,
       { label: 'spec', phase: 'Spec', schema: SPEC },
     )
-    if (!spec) throw new Error('The spec agent returned nothing')
-    const thin = spec.tasks.filter((t) => !t.readiness || t.readiness.length < 40)
+    if (!spec && !stopped) throw new Error('The spec agent returned nothing')
+    const thin = (spec ? spec.tasks : []).filter((t) => !t.readiness || t.readiness.length < 40)
     if (thin.length) throw new Error(`The spec left the readiness answers thin for: ${thin.map((t) => t.id).join(', ')}`)
-    tasks = spec.tasks
-    for (const d of spec.forOwner || []) result.decisions.push(`${d} (from the spec)`)
-    log(
+    tasks = spec ? spec.tasks : []
+    for (const d of (spec && spec.forOwner) || []) result.decisions.push(`${d} (from the spec)`)
+    if (spec) log(
       `Spec: ${tasks.length} tasks. ${spec.forOwner && spec.forOwner.length ? `For ${OWNER}: ${spec.forOwner.join(' | ')}` : `Nothing waits on ${OWNER}.`}`,
     )
     // Never build on a decision nobody made. Minerva's first slice logged the
     // spec's questions and built on; they came back as hand-backs over four passes.
-    if ((spec.forOwner || []).length && has('build')) result.waitingOnOwner = true
+    if (spec && (spec.forOwner || []).length && has('build')) result.waitingOnOwner = true
   }
   tasks = tasks || []
+  allTasks = tasks
   const ids = new Set(tasks.map((t) => t.id))
   for (const t of tasks)
     for (const d of t.dependsOn || [])
@@ -946,7 +972,7 @@ try {
     log(
       `Stopped after research: ${result.decisions.length} decision${result.decisions.length === 1 ? '' : 's'} for ${OWNER} before anything builds. Answer them in args.decisions and run again with the same slug.`,
     )
-  const going = !result.waitingOnOwner
+  const going = !result.waitingOnOwner && !(stopped && !tasks.length)
 
   // --- Build -------------------------------------------------------------------
   const done = new Set()
@@ -1072,7 +1098,8 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
 
   const absorb = (t, r) => {
     if (r && r.status === 'done') done.add(t.id)
-    else if (r && r.status === 'partial' && (stopped || (t.partials = (t.partials || 0) + 1) < 2))
+    // Wound down near a usage limit is no strike against the task, within reason.
+    else if (r && r.status === 'partial' && (r.woundDown ? (t.windDowns = (t.windDowns || 0) + 1) < 5 : (t.partials = (t.partials || 0) + 1) < 2))
       t.brief += `\n\nAn earlier attempt stopped early. What it said was left: ${r.notes}`
     else {
       blocked.add(t.id)
@@ -1199,7 +1226,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
     }
     const preview = async (t) => {
       if (!SCREENS) return
-      const review = await run(
+      const review = await runWhole(
         'gate',
         `Preview review of task "${t.id}" (${t.title}) before anything builds on it. Use the screen-verify skill on these screens only: ${(t.routes || []).join(', ') || 'the screens it changed'}. Judge it strictly against the project's design docs, the screen-design skill and its research decision. Fix nothing.`,
         { label: `preview:${t.id}`, phase: 'Preview', schema: GATE, marks: ['preview'] },
@@ -1293,7 +1320,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       const built = group.filter((t) => done.has(t.id))
       if (!built.length) return
       const name = built.map((t) => t.id).join('+')
-      const review = await run(
+      const review = await runWhole(
         'reviewer',
         `Fresh review of a change you didn't see being built, for these tasks: ${built.map((t) => `${t.id}: ${t.files.join(', ')}`).join('; ')}. Read \`git diff ${DIFF_BASE}...HEAD\` on those files and review it against ${CONFIG.readiness}, the security-check skill's checklist and the project's writing rules. Check each acceptance statement has a test:\n${built.flatMap((t) => (t.acceptance || []).map((a) => `- ${t.id}: ${a}`)).join('\n')}\nEvery finding needs evidence (file and line). Fix nothing.`,
         { label: `review:${name}${suffix}`, phase: 'Build', schema: GATE },
@@ -1407,9 +1434,6 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       .filter((t) => !done.has(t.id))
       .map((t) => `${t.id} (${blocked.has(t.id) ? `blocked: ${blockedWhy[t.id] || 'no reason recorded'}` : 'not reached'})`)
   }
-
-  // A stopped or paused run gives the lead the tasks to pass when it goes on.
-  if (stopped && tasks.length) result.taskGraph = tasks
 
   // --- Verify: scripts, then CI, then the gates that need judgement --------------
   const waitsOnBlocked = (t, seen = new Set()) =>
@@ -1527,7 +1551,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       findings: [],
     })
     const results = await pool(active, (g) =>
-      run('gate', `${GATE_PROMPTS[g]()} Fix nothing.`, {
+      runWhole('gate', `${GATE_PROMPTS[g]()} Fix nothing.`, {
         label: `gate:${g}`,
         phase: 'Verify',
         schema: GATE,
@@ -1535,7 +1559,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         marks: g === 'access' ? ['access', 'security'] : [g],
         ...(g === 'access' ? { effort: ROLE_EFFORT.reviewer } : {}),
       }).then(
-        (r) => (r ? { ...r, gate: g } : noResult(g)),
+        (r) => (r ? { ...r, gate: g } : noResult(g, stopped ? 'the run was stopped or paused first' : undefined)),
         (e) => noResult(g, (e && e.message) || String(e)),
       ),
     )
@@ -1548,7 +1572,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
   const recheck = (g, sent) => {
     const findings = sent.filter((x) => x.kind !== 'untested')
     const untested = sent.filter((x) => x.kind === 'untested')
-    return run(
+    return runWhole(
       'gate',
       `Recheck for gate "${g.gate}". These are exactly the findings sent for fixing after your first pass. Check only whether each one is fixed now${g.gate === 'ui' ? ' (re-shoot only the screens they name)' : g.gate === 'tests' ? ` (${ciText()})` : ''}. In findings, list each one that is not fixed, with its where and problem as given here, and leave out the ones that are.${untested.length ? ' In uncovered, list each statement below that still has no test.' : ''} Anything new you notice on screens or code the fix did not touch goes in followUps, not findings. Fix nothing.${findings.length ? `\n${findings.map((x) => `- [${x.severity}] ${x.where}: ${x.problem}`).join('\n')}` : ''}${untested.length ? `\nAcceptance statements that need a test:\n${untested.map((x) => `- ${x.statement}`).join('\n')}` : ''}`,
       { label: `recheck:${g.gate}`, phase: 'Verify', schema: GATE, marks: [g.gate] },
@@ -2094,6 +2118,9 @@ Screens the run changed: ${uiTasks.map((t) => (t.routes || []).join(', ') || t.t
 } finally {
   // --- Teardown: always, however the run ended ---------------------------------------
   phase('Teardown')
+  // A stopped or paused run gives the lead the tasks to pass when it goes on,
+  // without this run's strikes against them.
+  if (stopped && allTasks.length) result.taskGraph = allTasks.map(({ partials, windDowns, ...t }) => t)
   result.teardown = await control(`node scripts/loop/run.mjs finish --slug ${SLUG} --run ${RUN_ID} --flow ${FLOW}`, 'finish')
   result.stopped = stopped
 }

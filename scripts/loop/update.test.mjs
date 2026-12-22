@@ -20,7 +20,7 @@ after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })))
 const GH = `#!/bin/sh
 case "$1 $2" in
   "--version ") echo gh;;
-  "pr list") echo '[{"number":1,"url":"u","headRefOid":"abc"}]';;
+  "pr list") echo "[{\\"number\\":1,\\"url\\":\\"u\\",\\"headRefOid\\":\\"$(git ls-remote origin refs/heads/loop/s | cut -f1)\\"}]";;
   "pr merge") echo merged >> "$(dirname "$0")/merges";;
   "pr view") echo '{"mergeCommit":{"oid":"m"},"url":"u","state":"MERGED"}';;
 esac
@@ -52,9 +52,10 @@ function setup(files = {}) {
     repo.git('checkout', '-q', 'loop/s')
   }
   const ship = (command) => repo.run('ship.mjs', [command, '--slug', 's']).json
+  const push = () => repo.git('push', '-q', 'origin', 'loop/s')
   const read = (path) => readFileSync(join(repo.root, path), 'utf8')
   const merges = () => spawnSync('cat', [join(bin, 'merges')], { encoding: 'utf8' }).stdout.trim()
-  return { repo, change, other, ship, read, merges }
+  return { repo, change, other, push, ship, read, merges }
 }
 
 describe('ship.mjs update', () => {
@@ -86,6 +87,15 @@ describe('ship.mjs update', () => {
     assert.equal(t.repo.git('status', '--porcelain'), '')
     assert.equal(t.read('x.ts'), 'mine\n')
   })
+  it('starts over from a merge someone left half done', () => {
+    const t = setup({ 'x.ts': 'start\n' })
+    t.change({ 'x.ts': 'mine\n' }, 'mine')
+    t.other({ 'x.ts': 'theirs\n' })
+    t.repo.sh('git', ['fetch', '-q', 'origin'])
+    t.repo.sh('git', ['merge', 'origin/main'])
+    assert.equal(t.ship('update').stage, 'conflict')
+    assert.equal(t.repo.git('status', '--porcelain'), '')
+  })
   it("joins the loop's own records without a person", () => {
     const costs = (...runs) => JSON.stringify({ runs: runs.map((run, i) => ({ run, at: `2026-01-0${i + 1}` })) }, null, 2)
     const t = setup({ 'docs/build-loop/costs.json': costs('one'), 'docs/build-loop/lessons.md': '- first\n' })
@@ -113,18 +123,25 @@ describe('ship.mjs merge beside other runs', () => {
   it('merges a branch that holds the newest base branch', () => {
     const t = setup()
     t.change({ 'a.txt': 'a' }, 'mine')
+    t.push()
     assert.equal(t.ship('merge').ok, true)
     assert.equal(t.merges(), 'merged')
   })
   it('refuses one that was never checked with what merged since, until it takes that in', () => {
     const t = setup()
     t.change({ 'a.txt': 'a' }, 'mine')
+    t.push()
     t.other({ 'b.txt': 'b' })
     const r = t.ship('merge')
     assert.equal(r.ok, false)
     assert.equal(r.behind, true)
     assert.equal(t.merges(), '')
     t.ship('update')
+    assert.equal(t.ship('merge').ok, false, 'taken in here, but not pushed: GitHub would merge the old commit')
+    assert.equal(t.merges(), '')
+    assert.equal(t.ship('update').updated, true, 'asked again, it still says there is something to check and push')
+    t.push()
+    assert.equal(t.ship('update').updated, false)
     assert.equal(t.ship('merge').ok, true)
   })
 })

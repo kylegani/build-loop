@@ -21,6 +21,24 @@ describe('several runs at once', () => {
     assert.equal(t.start('c').json?.ok, true)
   })
 
+  it('leaves a clean worktree when a run finishes, so the same slug can go on', () => {
+    const t = setup()
+    t.start('a')
+    t.r.write('.claude/worktrees/loop-a/docs/build-loop/costs.json', '{"runs":[]}')
+    t.script('a', 'run.mjs', ['finish', '--slug', 'a', '--run', 'a'])
+    assert.equal(t.r.sh('git', ['status', '--porcelain'], { cwd: t.tree('a') }).stdout, '')
+  })
+
+  it('gives its share back while it only runs checks', () => {
+    const t = setup()
+    t.start('a')
+    const wants = () => JSON.parse(readFileSync(t.file('active/a.json'), 'utf8')).want
+    t.script('a', 'run.mjs', ['slots', '--slug', 'a', '--want', '4'])
+    assert.equal(wants(), 4)
+    t.script('a', 'checks.mjs', ['--base', 'main'])
+    assert.equal(wants(), 1)
+  })
+
   it('refuses the same slug from another session, and a second run in one session', () => {
     const t = setup()
     t.start('a')

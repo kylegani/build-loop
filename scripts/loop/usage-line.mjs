@@ -13,24 +13,22 @@
 //   input=$(cat); echo "$input" | node scripts/loop/usage-line.mjs
 // It always exits 0 and prints something: a status line must never fail.
 import { loopConfig } from './lib/loop-config.mjs'
-import { USAGE_FILE, currentPlan, exclusively, mergeUsage, readJson, workingAgents, writeJson } from './lib/runs.mjs'
+import { USAGE_FILE, believed, currentPlan, exclusively, mergeUsage, readJson, workingAgents, writeJson } from './lib/runs.mjs'
 
 const parts = []
 try {
   let input = ''
   for await (const chunk of process.stdin) input += chunk
-  const limits = JSON.parse(input || '{}').rate_limits
+  const { rate_limits: limits, session_id: session } = JSON.parse(input || '{}')
   const usage = exclusively(() => {
-    const next = mergeUsage(readJson(USAGE_FILE), limits)
+    const next = mergeUsage(readJson(USAGE_FILE), limits, Date.now(), session)
     if (limits) writeJson(USAGE_FILE, next)
     return next
   })
-  const now = Date.now()
-  const live = (w) => w && w.resetsAt > now
-  const { five_hour: hours, seven_day: week } = usage.windows
+  const { five_hour: hours, seven_day: week } = believed(usage)
   const clock = (ms) => new Date(ms).toTimeString().slice(0, 5)
-  if (live(hours)) parts.push(`5-hour ${Math.round(hours.used)}% (resets ${clock(hours.resetsAt)})`)
-  if (live(week)) parts.push(`week ${Math.round(week.used)}%`)
+  if (hours) parts.push(`5-hour ${Math.round(hours.used)}% (resets ${clock(hours.resetsAt)})`)
+  if (week) parts.push(`week ${Math.round(week.used)}%`)
   const plan = currentPlan(loopConfig())
   const runs = Object.keys(plan.shares).length
   const working = workingAgents().filter((a) => a.role !== 'loop-runner').length

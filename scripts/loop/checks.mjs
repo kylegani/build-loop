@@ -25,9 +25,10 @@
 // scripts/loop/lib/port.mjs), also passed as LOOP_PORT.
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { takeHeavyLock } from './lib/heavy-lock.mjs'
 import { MAIN_ROOT, ROOT as SCRIPT_ROOT, loopConfig } from './lib/loop-config.mjs'
+import { touchRun } from './lib/runs.mjs'
 import { DEFAULT_PORTS, pickPort, recordedPort, usesPort, withPort } from './lib/port.mjs'
 
 const arg = (name) => {
@@ -48,6 +49,7 @@ function worktreeRoot() {
   return SCRIPT_ROOT
 }
 const ROOT = worktreeRoot()
+const worktreeSlug = () => basename(ROOT).match(/^loop-(.+)$/)?.[1] ?? null
 const config = loopConfig()
 const port =
   recordedPort(ROOT) ??
@@ -57,6 +59,10 @@ const base = arg('base') ?? `origin/${config.baseBranch}`
 const only = arg('only')
   ?.split(',')
   .map((s) => s.trim())
+
+// Checks need no agents of their own, so the run's share is free meanwhile.
+const checking = config.branchPrefix && worktreeSlug()
+if (checking) touchRun(checking, { want: 1 })
 
 takeHeavyLock('the loop check script', {
   waitMs: 8 * 60 * 1000,
