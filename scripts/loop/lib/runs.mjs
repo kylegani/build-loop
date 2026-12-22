@@ -253,7 +253,7 @@ export function risePerMinute(reading, now = Date.now(), since = 0) {
 
 /**
  * How careful to be, from the usage alone:
- *   unknown  no news for a while: a fixed, small number of agents
+ *   unknown  no news for a while, or no 5-hour figure: a fixed, small number of agents
  *   grow     room to spare: one more agent at a time
  *   hold     on course to come close, or too early to tell: no change
  *   slow     on course to run out before the 5-hour reset: half as many
@@ -284,7 +284,9 @@ export function usageLevel(usage, settings, now = Date.now(), since = 0) {
   if (now - news > settings.freshMinutes * MINUTE)
     return { level: 'unknown', reason: 'No new usage reading for a while (the status line gives it).', ...also }
   const weekly = half ? ` ${said(week, 'weekly')}, so at most half the agents work.` : ''
-  if (!hours) return { level: 'grow', reason: `Usage has room.${weekly}`, ...also }
+  // Claude Code can give the week alone. The 5-hour limit is the one a few busy
+  // agents reach first, so without it nothing says there is room.
+  if (!hours) return { level: 'unknown', reason: `Claude Code has not reported the 5-hour limit.${weekly}`, ...also }
   const { slow, drain } = settings.fiveHour
   const rise = risePerMinute(hours, now, since)
   if (rise === null)

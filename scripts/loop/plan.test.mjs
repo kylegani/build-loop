@@ -77,6 +77,13 @@ describe('how careful to be', () => {
     const u = readings(Array.from({ length: 61 }, (_, i) => [60 - i, 40, 20]))
     assert.equal(level(u), 'unknown')
   })
+  it('counts as unknown while the 5-hour figure is missing, however fresh and low the week', () => {
+    const u = readings([[20, null, 25], [0, null, 26]])
+    assert.equal(level(u), 'unknown')
+    assert.match(usageLevel(u, settings, NOW).reason, /5-hour/)
+    assert.equal(level(readings([[0, null, 91]])), 'drain')
+    assert.equal(level(readings([[0, null, 97]])), 'stop')
+  })
   it('holds drain and stop until the reset, however old the reading', () => {
     assert.equal(level(readings([[120, 96, 10]])), 'stop')
     assert.equal(level(readings([[120, 91, 10]])), 'drain')
