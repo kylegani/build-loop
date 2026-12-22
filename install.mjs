@@ -153,8 +153,14 @@ for (const source of SOURCES)
       skipped.push(rel)
       continue
     }
+    // The design tools setup added to an agent's tools line belong to the
+    // project, so a reinstall keeps them.
+    const own = /^\.claude\/agents\/.*\.md$/.test(rel) && existsSync(dest)
+      ? (readFileSync(dest, 'utf8').match(/^tools:.*$/m)?.[0] ?? '').split(',').map((t) => t.trim()).filter((t) => t.startsWith('mcp__'))
+      : []
     mkdirSync(dirname(dest), { recursive: true })
     cpSync(file, dest)
+    if (own.length) writeFileSync(dest, readFileSync(dest, 'utf8').replace(/^(tools:.*)$/m, (line) => [line, ...own].join(', ')))
     copied.push(rel)
   }
 
