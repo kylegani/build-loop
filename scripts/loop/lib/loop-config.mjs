@@ -8,9 +8,9 @@
 //     run). Run records, research, lessons and costs are files in it,
 //     committed with the run's branch.
 //   - LOOP_DIR sits beside the repository's shared .git, so the run lock,
-//     the stop switch and the heavy lock hold across every worktree on the
-//     machine: one run and one heavy process at a time, whichever checkout
-//     they started in.
+//     the stop switches and the heavy lock hold across every worktree on the
+//     machine: several runs work at once (lib/runs.mjs) and one heavy process
+//     at a time, whichever checkout they started in.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
@@ -36,6 +36,7 @@ function commonRoot() {
 
 export const MAIN_ROOT = commonRoot()
 export const LOOP_DIR = join(MAIN_ROOT, '.loop')
+// Written only by copies of the loop from before runs could work side by side.
 export const RUN_LOCK = join(LOOP_DIR, 'run.lock')
 export const STOP_FILE = join(LOOP_DIR, 'stop')
 export const HEAVY_LOCK = join(LOOP_DIR, 'heavy.lock')
@@ -56,7 +57,11 @@ export function loopConfig() {
   const project = existsSync(PROJECT_CONFIG)
     ? strip(JSON.parse(readFileSync(PROJECT_CONFIG, 'utf8')))
     : {}
-  return { ...defaults, ...project, configured: existsSync(PROJECT_CONFIG) }
+  // agents holds several numbers, so a project may set one and keep the rest.
+  const agents = { ...strip(defaults.agents ?? {}), ...strip(project.agents ?? {}) }
+  for (const window of ['fiveHour', 'weekly'])
+    agents[window] = { ...defaults.agents?.[window], ...project.agents?.[window] }
+  return { ...defaults, ...project, agents, configured: existsSync(PROJECT_CONFIG) }
 }
 
 // Words that only start another program: env assignments, shells, package
@@ -825,17 +830,28 @@ export function invokesForbidden(command, config = loopConfig(), ctx = {}) {
 // own scripts, agent types, skills, settings, CI and the keys stay as the
 // owner set them, whatever the role. The lock and stop files in .loop/ are
 // the scripts' alone.
-const CONTROL_FILES = new Set(['run.lock', 'heavy.lock', 'stop', 'graph-refresh.lock', 'guard-debug', 'guard.log'])
+const CONTROL_FILES = new Set([
+  'run.lock',
+  'heavy.lock',
+  'plan.lock',
+  'merge.lock',
+  'stop',
+  'stops',
+  'active',
+  'agents',
+  'usage.json',
+  'pool.json',
+  'graph-refresh.lock',
+  'guard-debug',
+  'guard.log',
+])
 
-/** The run's worktree, from the run lock, else the checkout this file sits in. */
-export function runWorktree() {
-  try {
-    const lock = JSON.parse(readFileSync(RUN_LOCK, 'utf8'))
-    if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(lock.slug ?? '')) {
-      const path = join(WORKTREES_DIR, `loop-${lock.slug}`)
-      if (existsSync(path)) return path
-    }
-  } catch {}
+/** A run's worktree, from its slug, else the checkout this file sits in. */
+export function runWorktree(slug) {
+  if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug ?? '')) {
+    const path = join(WORKTREES_DIR, `loop-${slug}`)
+    if (existsSync(path)) return path
+  }
   return ROOT
 }
 
@@ -1033,12 +1049,15 @@ export function isHeavy(command, config = loopConfig()) {
   )
 }
 
+// Signal 0 asks whether a process exists without touching it. EPERM means it
+// exists but this process may not signal it, which the macOS sandbox answers
+// for every process it didn't start, so only ESRCH (no such process) is dead.
 export function alive(pid) {
   if (!pid) return false
   try {
     process.kill(pid, 0)
     return true
-  } catch {
-    return false
+  } catch (error) {
+    return error?.code === 'EPERM'
   }
 }

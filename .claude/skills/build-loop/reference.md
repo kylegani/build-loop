@@ -10,7 +10,7 @@ Audit (on its own): the whole repo against the readiness standard -> a task grap
 
 | Stage | What happens | Agent type |
 | --- | --- | --- |
-| Preflight | Refuses to run outside the run's own worktree. Takes the run lock, reads the settings, earlier state and the newest 20 lessons, and estimates the cost from earlier runs. | `loop-runner` |
+| Preflight | Refuses to run outside the run's own worktree. Registers the run, reads the settings, earlier state and the newest 20 lessons, and estimates the cost from earlier runs. | `loop-runner` |
 | Spec | The goal becomes decisions and a task graph, saved as `tasks.json` beside the spec. Each task owns its files, names its areas, asks a research question for anything new, answers the readiness standard, and tags its acceptance statements. Every choice only the owner can make, and every conflict between the project's rules and its design sources, goes in `forOwner` with a recommended answer. While any is open the run stops after research, with the questions in `decisions` and `waitingOnOwner: true`; the owner's answers go in `args.decisions` for the next run, and the spec, builders and words gate follow them. | `loop-spec` |
 | Research | One researcher and one write-up per task, for at most two questions (a task with more has the rest logged and left out), each from one kind of source: design-reference tools or real products for design, official documentation for the installed version for framework conventions, web search with sources for industry practice, the vendor's own API docs for vendor behaviour. Builders read only the decision. | `loop-researcher` |
 | Preview | A new screen or redesign is built alone, shot at every width and theme, reviewed, and fixed before anything builds on it. | `loop-builder`, `loop-gate`, `loop-fixer` |
@@ -80,8 +80,24 @@ Rules live in the agent types and the guard hook (`scripts/loop/guard.mjs`), whi
 
 - **Worktrees.** Every run works on its own branch in its own worktree under `.claude/worktrees/`. Locks live in `.loop/` beside the shared `.git`, so they hold across every worktree on the machine.
 - **One copy.** The preflight (`run.mjs start`) refuses to run when any loop file differs from what `install.mjs` recorded in `.claude/build-loop.manifest.json`, or is missing, and names each one. A copy installed before the manifest existed runs with a warning until it is installed again.
-- **One run at a time.** The run lock has a heartbeat; a crashed run's lock counts as abandoned after `abandonedLockMinutes`.
-- **One heavy process at a time.** The check script and screenshots take the heavy lock. A project can take it in its own e2e runner too (see the README).
+- **Several runs at once.** Each run works from its own Claude Code session, in its own worktree, with its own record (`.loop/active/<slug>.json`), stop switch, port, prepared reading, screenshots and costs. `agents.maxRuns` (3) run at most. A run whose session has ended, or that nothing was heard from for `abandonedLockMinutes`, gives its place back. One session runs one loop at a time.
+- **Agents follow usage.** The runs share one number of agents, set from how much of the 5-hour and weekly limits is used and how fast it rises (`agents` in the settings, `scripts/loop/lib/runs.mjs`):
+
+  | Level | When | What happens |
+  | --- | --- | --- |
+  | unknown | no reading has changed for `freshMinutes` | at most `maxParallel` agents a run, `unknownTotal` in all |
+  | grow | room to spare | one more agent every `changeMinutes`, up to `maxTotal`, when a run has work for it |
+  | hold | on course to come close, or too soon after a change to tell | no change |
+  | slow | on course to pass `drain` before the 5-hour reset | half as many |
+  | drain | past `drain` | one agent a run; the newest others are told to save and finish |
+  | stop | past `stop` | every agent but those that save work is told to finish; runs commit, save and end with `paused` |
+
+  Past the weekly `slow` at most half of `maxTotal` work, whatever the level. Drain and stop hold until the reset, however old the reading.
+
+  A wave asks for its share when it starts and each time an agent ends with tasks waiting. A smaller share never cuts an agent off: the guard hook winds agents down only at drain and stop, and each gets 8 more commands to save its work. A gate, review or spec that was wound down is run once more or counts as no result, never as a pass. If the account does reach a limit, Claude Code itself holds the workflow and goes on after the reset, while the session stays open.
+- **Where the reading comes from.** Claude Code gives the percentages to the status line only, so `scripts/loop/usage-line.mjs` is the project's status line and saves them. Agents in every session and project use the same allowance, so work elsewhere shows up in the percentages.
+- **Taking in the base branch.** Other runs merge while one works. The branch takes in the base branch before its checks, and again before the approver merges, with checks and CI run again when something came in. A conflict, or two migrations with one number, goes to a fixer once and then to the owner. The loop's own records join by themselves. `ship.mjs merge` refuses a branch that lacks something merged since.
+- **One heavy process at a time.** The check script and screenshots take the heavy lock, whichever run they belong to. A check that finds it held waits its turn, and waiting is never reported as a failure. A project can take it in its own e2e runner too (see the README).
 - **A stop switch.** `node scripts/loop/run.mjs stop`; the guard then refuses every subagent's next command.
 - **No polling.** The guard refuses sleep loops; the scripts wait in the foreground in pieces under 10 minutes.
 - **Script output.** The loop reads the first complete JSON object a runner returns, whatever text follows it, and runs a runner once more when it returns no JSON. A payload written for a script carries the sha256 of its JSON, in the prompt and as `--sha256`, so the script can refuse a payload the runner changed.

@@ -47,7 +47,7 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
     stages: ['build', 'verify', 'document'],
     tasks: ['a', 'b', 'c', 'd'].map((id) => task(id)).concat(task('e', { dependsOn: ['a', 'b', 'c', 'd'] })),
   })
-  check('never more than 2 agents at once', r.peak <= 2)
+  check('without a limit on usage, never more agents at once than agents.maxPerRun', r.peak > 2 && r.peak <= SETTINGS.agents.maxPerRun)
   check('e builds after a to d', r.calls.indexOf('build:e') > r.calls.indexOf('build:d'))
   check('teardown runs', r.calls.includes('control:finish'))
   check('the access gate runs', r.calls.includes('gate:access'))
@@ -581,7 +581,7 @@ const handback = (r) => (!r.calls.some((c) => /^approve/.test(c)) && r.prompts['
     'the owner flow starts no per-task builders and no wave integrators',
     !r.calls.some((l) => l.startsWith('build:') || l.startsWith('integrate:wave')),
   )
-  check('the owner flow keeps to 2 agents at once', r.peak <= 2)
+  check('the owner flow keeps to agents.maxPerRun', r.peak <= SETTINGS.agents.maxPerRun)
   check(
     'the loop runs a fresh review after the last owner of a connected group',
     r.calls.indexOf('review:a+b') > r.calls.indexOf('own:b') && r.calls.includes('review:c'),
@@ -1317,6 +1317,148 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
     },
   )
   check('a retro that fails leaves the run its result', Boolean(r.out) && r.out.retro === null && r.logs.some((m) => /retro failed/.test(m)))
+}
+
+// --- How many agents run at once, and pausing near a usage limit ---
+const six = ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => task(id, { ui: false, areas: ['data'] }))
+{
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: six }, { slots: () => 1 })
+  check('one agent at a time when that is the share, and every task still built', r.peak === 1 && six.every((t) => r.calls.includes(`build:${t.id}`)))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: six, maxParallel: 2 })
+  check('args.maxParallel caps a run however much room there is', r.peak === 2 && r.wants.every((n) => n <= 2))
+  check('and is passed to the script that shares agents out', /--max 2/.test(r.prompts['control:start']))
+}
+{
+  let building = 0
+  let most = 0
+  const early = []
+  const build = Object.fromEntries(
+    six.map((t) => [
+      t.id,
+      async () => {
+        building += 1
+        most = Math.max(most, building)
+        early.push(building)
+        await new Promise((go) => setTimeout(go, 15))
+        building -= 1
+        return built(t.id)
+      },
+    ]),
+  )
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: six }, { build, slots: (n) => (n === 1 ? 1 : 4) })
+  check('more agents start when the share grows in the middle of a wave', early[0] === 1 && most > 1 && r.out.notDone.length === 0)
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: six }, { slots: (n) => (n === 1 ? 3 : 1) })
+  check('a smaller share cuts no running agent off and loses no task', six.every((t) => r.calls.filter((c) => c === `build:${t.id}`).length === 1) && r.out.notDone.length === 0)
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: ['build', 'verify', 'document', 'approve', 'retro'], tasks: six },
+    { slots: (n) => (n === 1 ? 2 : { slots: 0, level: 'stop', reason: '95% used.', resumeAt: '2026-01-01T12:00:00.000Z' }) },
+  )
+  const begun = r.calls.filter((c) => /^build:/.test(c)).length
+  check('usage nearly out: nothing new is built, what ran is committed and saved', begun === 2 && r.calls.includes('integrate:wave-1') && r.calls.includes('control:state-1'))
+  check('the run says it paused and until when', r.out.paused?.resumeAt === '2026-01-01T12:00:00.000Z' && r.out.paused.reason === '95% used.')
+  check('tasks it never reached stay to be built, not blocked', r.out.notDone.length === 4 && r.out.notDone.every((t) => /not reached/.test(t)))
+  check('a paused run starts no gate, approver or retro, and is torn down', !r.calls.some((c) => /^(gate|approve|retro|document)/.test(c)) && r.calls.includes('control:finish'))
+  check('and hands back its tasks for the next start', r.out.taskGraph?.length === 6)
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: six }, { slots: () => ({ slots: 0, level: 'stop', reason: 'r' }) })
+  check('a pause before the first agent ends the run without hanging', !r.error && r.out.paused && !r.calls.some((c) => /^(build|integrate)/.test(c)))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: six }, { slots: () => ({ ok: false, reason: 'no file' }) })
+  check('an answer that fails keeps the starting number', r.peak <= SETTINGS.maxParallel && r.out.notDone.length === 0 && !r.out.paused)
+}
+{
+  const partial = { a: (state) => built('a', { status: state.calls.filter((c) => c === 'build:a').length ? 'partial' : 'done', notes: 'half' }) }
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: six }, { build: partial, slots: (n) => (n === 1 ? 2 : { slots: 0, reason: 'r' }) })
+  check('an agent wound down part way leaves its task to be finished, not blocked', r.out.notDone.some((t) => /^a \(not reached\)/.test(t)))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { slots: () => ({ slots: 0, level: 'stop', reason: 'r' }) },
+  )
+  check('gates a pause kept from starting never count as passed', r.out.gates.length > 0 && r.out.gates.every((g) => !g.pass && g.noResult))
+}
+{
+  const r = await runLoop({ goal: 'g', flow: 'owner', stages: ['build'], tasks: [task('a'), task('b', { dependsOn: ['a'] })] }, { slots: () => ({ slots: 0, reason: 'r' }) })
+  check('the owner flow asks between tasks and pauses there', r.calls.includes('own:a') && !r.calls.includes('own:b') && Boolean(r.out.paused))
+}
+
+{
+  const cut = { pass: false, findings: [], summary: 'most of the diff unread', woundDown: true }
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { gates: { 'gate:access': cut, 'gate:access-again': cut } })
+  const gate = r.out.gates.find((g) => g.gate === 'access')
+  check('a gate wound down twice never counts as passed, and nothing merges', !gate.pass && gate.noResult && !r.calls.includes('approve') && Boolean(handback(r)))
+  const once = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { gates: { 'gate:access': cut } })
+  check('a gate wound down once is run again whole', once.calls.includes('gate:access-again') && once.out.gates.every((g) => g.pass) && once.calls.includes('approve'))
+}
+{
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { failGate: 'gate:access', recheck: (l) => ({ gate: l, pass: true, summary: 's', findings: [], woundDown: true }) },
+  )
+  check('a recheck cut short never counts its findings as fixed', r.out.gates.some((g) => g.gate === 'access' && !g.pass))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { slots: () => ({ slots: 0, level: 'stop', reason: 'r' }) })
+  check('a pause at the gates hands the tasks back too, and approves nothing', r.out.paused && r.out.taskGraph?.length === 1 && !r.calls.some((c) => /^approve|handback/.test(c)))
+}
+{
+  let tries = 0
+  const a = () => built('a', ++tries < 4 ? { status: 'partial', notes: 'n', woundDown: true } : {})
+  const r = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { build: { a } })
+  check('being wound down is no strike against a task', tries === 4 && r.out.notDone.length === 0)
+  let ends = 0
+  const never = () => ((ends += 1), built('a', { status: 'partial', notes: 'n', woundDown: true }))
+  const stuck = await runLoop({ goal: 'g', stages: ['build'], tasks: [task('a')] }, { build: { a: never } })
+  check('but it cannot go round for ever', ends === 5 && stuck.out.notDone.length === 1)
+}
+{
+  const r = await runLoop({ goal: 'g' }, { spec: () => ({ specPath: 's', decisions: [], tasks: [], woundDown: true }), slots: () => ({ slots: 0, reason: 'r' }) })
+  check('a spec cut short is never built from; the run pauses', !r.error && r.out.paused && !r.calls.some((c) => c.startsWith('build:')))
+}
+{
+  const r = await runLoop({ goal: 'g', stages: ['audit'] }, { failGate: 'audit:scale', slots: (n) => (n === 1 ? 1 : { slots: 0, reason: 'r' }) })
+  check('a paused audit keeps what it found', r.out.paused && r.out.auditFindings?.length === 1 && !r.calls.includes('audit:plan'))
+}
+{
+  const conflict = { ok: false, stage: 'conflict', reason: 'x conflicts' }
+  const r = await runLoop(
+    { goal: 'g', stages: VERIFY, tasks: [task('a')] },
+    { update: (l) => (l === 'control:update' ? conflict : { ok: true }), fixer: (l) => (l === 'fix:update' ? { fixed: [], notFixed: ['which wins?'], changedFiles: [] } : undefined) },
+  )
+  check('a choice between two changes goes to the owner', r.out.decisions.some((d) => /which wins\?/.test(d)))
+}
+
+// --- Beside other runs ---
+{
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { busy: 3 })
+  check('checks wait while another run has the machine, and that is no failure', r.calls.includes('control:checks-wait-3') && r.out.checks.ok && r.out.fixRounds === 0)
+}
+{
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] })
+  check('the branch takes in the base branch before its checks', r.calls.indexOf('control:update') !== -1 && r.calls.indexOf('control:update') < r.calls.indexOf('control:checks'))
+}
+{
+  const conflict = { ok: false, stage: 'conflict', reason: 'src/x.ts conflicts' }
+  const r = await runLoop({ goal: 'g', stages: VERIFY, tasks: [task('a')] }, { update: (l) => (l === 'control:update' ? conflict : { ok: true, updated: false }) })
+  check('a conflict with another change goes to a fixer, then verify goes on', r.calls.includes('fix:update') && /src\/x\.ts conflicts/.test(r.prompts['fix:update']) && r.calls.includes('gate:tests'))
+  const still = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { update: () => conflict })
+  check('a conflict no fixer settles stops verify and is handed back', !still.calls.some((c) => c.startsWith('gate:')) && /src\/x\.ts conflicts/.test(handback(still)))
+}
+{
+  const moved = (l) => ({ ok: true, updated: l === 'control:update-merge' })
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { update: moved })
+  check('a base branch that moved during the gates is taken in and checked again before the merge', r.calls.indexOf('control:checks-merge') > r.calls.indexOf('gate:tests') && r.calls.includes('control:merge-pr') && r.calls.indexOf('approve') > r.calls.indexOf('control:checks-merge'))
+  const bad = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { update: moved, prFails: 'refused', prFailsOn: 'merge-pr' })
+  check('and handed back when it cannot be', !bad.calls.includes('approve') && /with the newest develop/.test(handback(bad)))
 }
 
 if (failures.length) {

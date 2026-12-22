@@ -7,7 +7,8 @@
 //   node install.mjs --sync /path/to/your/repo
 //
 // Copies the skills, agent types, workflow and scripts, adds the guard hook
-// (for Bash and for every write tool) to the repo's .claude/settings.json,
+// (for Bash, every write tool, new agents and agents that end) and the usage
+// status line to the repo's .claude/settings.json,
 // and adds .loop/, .claude/worktrees/ and graphify-out/ to its .gitignore. It
 // never overwrites a file that already exists unless --force is given, and
 // lists what it skipped. It records this repo's commit and a sha256 per file
@@ -21,7 +22,7 @@
 // Claude Code in the repo and ask it to set up the build loop.
 import { execFileSync, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MANIFEST, loopFileHash, manifestDrift } from './scripts/loop/lib/loop-config.mjs'
@@ -152,8 +153,14 @@ for (const source of SOURCES)
       skipped.push(rel)
       continue
     }
+    // The design tools setup added to an agent's tools line belong to the
+    // project, so a reinstall keeps them.
+    const own = /^\.claude\/agents\/.*\.md$/.test(rel) && existsSync(dest)
+      ? (readFileSync(dest, 'utf8').match(/^tools:.*$/m)?.[0] ?? '').split(',').map((t) => t.trim()).filter((t) => t.startsWith('mcp__'))
+      : []
     mkdirSync(dirname(dest), { recursive: true })
     cpSync(file, dest)
+    if (own.length) writeFileSync(dest, readFileSync(dest, 'utf8').replace(/^(tools:.*)$/m, (line) => [line, ...own].join(', ')))
     copied.push(rel)
   }
 
@@ -181,7 +188,7 @@ settings.hooks ??= {}
 settings.hooks.PreToolUse ??= []
 // The guard reads Bash commands and the paths of every write tool.
 const added = []
-for (const matcher of ['Bash', 'Write|Edit|MultiEdit|NotebookEdit']) {
+for (const matcher of ['Bash', 'Write|Edit|MultiEdit|NotebookEdit', 'Agent|Workflow']) {
   const wired = settings.hooks.PreToolUse.some(
     (entry) => entry.matcher === matcher && (entry.hooks ?? []).some((h) => h.command === GUARD),
   )
@@ -189,7 +196,26 @@ for (const matcher of ['Bash', 'Write|Edit|MultiEdit|NotebookEdit']) {
   settings.hooks.PreToolUse.push({ matcher, hooks: [{ type: 'command', command: GUARD }] })
   added.push(matcher)
 }
+settings.hooks.SubagentStop ??= []
+if (!settings.hooks.SubagentStop.some((entry) => (entry.hooks ?? []).some((h) => h.command === GUARD))) {
+  settings.hooks.SubagentStop.push({ hooks: [{ type: 'command', command: GUARD }] })
+  added.push('agents that end')
+}
 const wired = !added.length
+
+// The status line is where Claude Code gives a script the usage percentages.
+// One the project or the person already has is never replaced.
+const USAGE_LINE = 'node "$CLAUDE_PROJECT_DIR/scripts/loop/usage-line.mjs"'
+const personal = (() => {
+  try {
+    return JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8')).statusLine
+  } catch {
+    return undefined
+  }
+})()
+const ownLine = settings.statusLine ?? personal
+const lineAdded = !ownLine
+if (lineAdded) settings.statusLine = { type: 'command', command: USAGE_LINE, refreshInterval: 30 }
 
 // Defaults the owner can change: no tool reads the keys files, and Bash runs
 // in the operating system sandbox, which also takes these read rules. Added
@@ -244,6 +270,11 @@ console.info(
     ? 'The guard hook was already in .claude/settings.json.'
     : `Added the guard hook to .claude/settings.json for ${added.join(' and ')}.`,
 )
+if (lineAdded) console.info('Added the usage status line to .claude/settings.json: runs set their number of agents from it.')
+else if (!String(ownLine.command ?? '').includes('usage-line.mjs'))
+  console.info(
+    `There is a status line already, so the loop's was not added and runs won't know how close you are to your limits. Have yours pass its input on: echo "$input" | ${USAGE_LINE}`,
+  )
 if (denied.length) console.info(`Denied reading ${denied.join(', ')} in .claude/settings.json.`)
 if (sandboxed)
   console.info(

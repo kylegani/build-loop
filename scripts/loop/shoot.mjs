@@ -36,7 +36,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { takeHeavyLock } from './lib/heavy-lock.mjs'
 import { LOOP_DIR, ROOT, loopConfig } from './lib/loop-config.mjs'
 import { DEFAULT_PORTS, pickPort, recordedPort, screensWithPort, usesPort } from './lib/port.mjs'
@@ -89,7 +89,8 @@ if (unknown.length)
   })
 
 const scrollTo = arg('scroll-to') ?? ''
-const dir = arg('out') ?? join(LOOP_DIR, 'shots')
+// A folder per worktree, so two runs never judge each other's screenshots.
+const dir = arg('out') ?? join(LOOP_DIR, 'shots', basename(ROOT))
 rmSync(dir, { recursive: true, force: true })
 mkdirSync(dir, { recursive: true })
 takeHeavyLock('loop screenshots', { waitMs: 8 * 60 * 1000 })

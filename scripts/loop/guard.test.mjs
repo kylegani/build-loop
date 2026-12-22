@@ -476,10 +476,12 @@ describe('how the guard is wired', () => {
     assert.equal(r.status, 0, r.stderr)
     const settings = JSON.parse(readFileSync(join(target, '.claude/settings.json'), 'utf8'))
     const matchers = settings.hooks.PreToolUse.filter((e) => e.hooks.some((h) => h.command.includes('scripts/loop/guard.mjs'))).map((e) => e.matcher)
-    assert.deepEqual(matchers.sort(), ['Bash', 'Write|Edit|MultiEdit|NotebookEdit'])
+    assert.deepEqual(matchers.sort(), ['Agent|Workflow', 'Bash', 'Write|Edit|MultiEdit|NotebookEdit'])
+    assert.equal(settings.hooks.SubagentStop.length, 1)
     spawnSync('node', [join(ROOT, 'install.mjs'), target], { encoding: 'utf8' })
     const again = JSON.parse(readFileSync(join(target, '.claude/settings.json'), 'utf8'))
     assert.equal(again.hooks.PreToolUse.length, settings.hooks.PreToolUse.length)
+    assert.equal(again.hooks.SubagentStop.length, 1)
   })
 })
 

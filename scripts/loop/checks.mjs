@@ -15,7 +15,8 @@
 //                only those once. A pass then makes them flaky, not failed: a
 //                failure in a file the change never touched is often a timer
 //                or a race.
-// Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check], flaky?: [file] }.
+// Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check], flaky?: [file] },
+// or { ok: false, busy: true, note } when another heavy process kept the machine.
 //
 // Every check runs at the root of the worktree the command was started in
 // (any folder inside it), even when the script itself is another checkout's
@@ -24,9 +25,10 @@
 // scripts/loop/lib/port.mjs), also passed as LOOP_PORT.
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { takeHeavyLock } from './lib/heavy-lock.mjs'
 import { MAIN_ROOT, ROOT as SCRIPT_ROOT, loopConfig } from './lib/loop-config.mjs'
+import { touchRun } from './lib/runs.mjs'
 import { DEFAULT_PORTS, pickPort, recordedPort, usesPort, withPort } from './lib/port.mjs'
 
 const arg = (name) => {
@@ -47,6 +49,7 @@ function worktreeRoot() {
   return SCRIPT_ROOT
 }
 const ROOT = worktreeRoot()
+const worktreeSlug = () => basename(ROOT).match(/^loop-(.+)$/)?.[1] ?? null
 const config = loopConfig()
 const port =
   recordedPort(ROOT) ??
@@ -57,7 +60,27 @@ const only = arg('only')
   ?.split(',')
   .map((s) => s.trim())
 
-takeHeavyLock('the loop check script', { waitMs: 8 * 60 * 1000 })
+// Checks need no agents of their own, so the run's share is free meanwhile.
+const checking = config.branchPrefix && worktreeSlug()
+if (checking) touchRun(checking, { want: 1 })
+
+takeHeavyLock('the loop check script', {
+  waitMs: 8 * 60 * 1000,
+  // Another run's tests can hold the machine for longer than one command may
+  // wait. That says nothing about this change, so it is reported apart from a
+  // failure and the caller runs the command again.
+  onBusy: (holder) => {
+    console.info(
+      JSON.stringify({
+        ok: false,
+        busy: true,
+        failures: [],
+        note: `Nothing was checked: ${holder.what} (process ${holder.pid}) has used the machine since ${holder.since}. Run this command again; it waits up to 8 minutes each time.`,
+      }),
+    )
+    process.exit(0)
+  },
+})
 
 function sh(command, args) {
   const r = args

@@ -143,3 +143,21 @@ describe('the loop-maintain skill', { skip: NO_INSTALLER }, () => {
     assert.ok(existsSync(join(target, '.claude/skills/build-loop/SKILL.md')))
   })
 })
+
+describe('installing again', { skip: NO_INSTALLER }, () => {
+  it("keeps the design tools setup added to an agent, and the project's own status line", () => {
+    const src = source()
+    const target = project()
+    sh(src, 'node', ['install.mjs', target])
+    const researcher = join(target, '.claude/agents/loop-researcher.md')
+    writeFileSync(researcher, read(researcher).replace(/^(tools:.*)$/m, '$1, mcp__shots__search'))
+    const settings = join(target, '.claude/settings.json')
+    writeFileSync(settings, JSON.stringify({ ...JSON.parse(read(settings)), statusLine: { type: 'command', command: 'mine' } }))
+    const r = sh(src, 'node', ['install.mjs', target, '--force'])
+    assert.equal(r.status, 0, r.out)
+    assert.match(read(researcher), /^tools: .*WebSearch, mcp__shots__search$/m)
+    assert.equal(JSON.parse(read(settings)).statusLine.command, 'mine')
+    assert.match(r.out, /status line already/)
+    assert.equal(sh(src, 'node', ['install.mjs', target, '--check']).status, 0)
+  })
+})

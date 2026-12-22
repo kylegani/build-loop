@@ -8,6 +8,9 @@
 //                                   { ok: true, pushed: true, url, number, sha }, or
 //                                   { ok: false, stage, reason, pushed } where stage is
 //                                   "setup", "dirty", "push" or "pull-request"
+//   update   --slug s               take in what other work merged into the base branch since.
+//                                   { ok: true, updated } (true too while the pushed branch lacks it) or { ok: false, stage, reason } where
+//                                   stage is "setup", "dirty", "conflict" or "migrations"
 //   ci       --slug s               the pull request's checks: pending, pass or fail
 //   matrix   --projects '["a"]'     which of these test suites CI never runs (ci.planCommand, else ci.workflowFile)
 //   risk     --slug s [--base ref]  reasons the change must go to the owner, from the diff alone
@@ -17,9 +20,12 @@
 //   revert   --slug s               revert every merge of the run's branch            (approver)
 //   comment  --slug s --body-file f comment on the pull request                      (approver)
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { ROOT, WORKTREES_DIR, loopConfig } from './lib/loop-config.mjs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { claimLock, releaseLock } from './lib/heavy-lock.mjs'
+import { LOOP_DIR, ROOT, WORKTREES_DIR, loopConfig } from './lib/loop-config.mjs'
+import { RECORDS } from './lib/merge-records.mjs'
+import { touchRun } from './lib/runs.mjs'
 
 const [command, ...rest] = process.argv.slice(2)
 const opt = (name) => {
@@ -54,7 +60,7 @@ const branch = slug ? `${config.branchPrefix}${slug}` : undefined
 const CONVENTIONAL = /^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert)(\([\w./-]+\))?!?: \S/
 const SIGNATURE = 'Opened by the build loop.'
 
-if (command !== 'risk' && sh('gh', ['--version']).status !== 0)
+if (!['risk', 'update'].includes(command) && sh('gh', ['--version']).status !== 0)
   fail('The gh CLI is not installed or not on the PATH.', command === 'pr' ? { stage: 'setup', pushed: false } : {})
 
 function openPr() {
@@ -62,6 +68,82 @@ function openPr() {
     'pr', 'list', '--head', branch, '--base', BASE, '--state', 'open',
     '--json', 'number,url,headRefOid', '--limit', '1',
   ])[0]
+}
+
+// Other runs merge while this one works, so the branch takes the base branch
+// in before it is checked, and again before it merges: two changes can each
+// pass alone and fail together.
+const lines = (text) => text.split('\n').filter(Boolean)
+const inHead = (ref) => sh('git', ['merge-base', '--is-ancestor', ref, 'HEAD']).status === 0
+function fetchBase() {
+  const r = sh('git', ['fetch', 'origin', BASE, '--quiet'])
+  return r.status === 0 ? null : `git fetch origin ${BASE} failed: ${r.stderr.slice(0, 300)}`
+}
+
+if (command === 'update') {
+  if (!slug) fail('Pass --slug.', { stage: 'setup' })
+  const head = sh('git', ['rev-parse', '--abbrev-ref', 'HEAD']).stdout
+  if (head !== branch) fail(`This checkout is on ${head}, not ${branch}.`, { stage: 'setup' })
+  // A merge someone began here and never finished: start it again from the top.
+  if (sh('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status === 0) sh('git', ['merge', '--abort'])
+  const dirty = sh('git', ['status', '--porcelain']).stdout
+  if (dirty) fail(`The worktree has uncommitted changes; commit them first:\n${dirty.slice(0, 500)}`, { stage: 'dirty' })
+  const unfetched = fetchBase()
+  if (unfetched) fail(unfetched, { stage: 'setup' })
+  const ref = `origin/${BASE}`
+
+  // Two branches can each add migration 0007 under different names, which git
+  // joins without a word.
+  const clash = () => {
+    if (!config.migrations) return null
+    const pattern = new RegExp(config.migrations)
+    const mine = lines(sh('git', ['diff', '--name-only', '--diff-filter=A', `${ref}...HEAD`]).stdout).filter((f) => pattern.test(f))
+    const theirs = lines(sh('git', ['ls-tree', '-r', '--name-only', ref]).stdout).filter((f) => pattern.test(f))
+    const number = (f) => basename(f).match(/^\d+/)?.[0]
+    const pairs = mine.flatMap((m) => theirs.filter((t) => number(m) && t !== m && number(t) === number(m)).map((t) => `${m} and ${t}`))
+    return pairs.length ? `This branch and ${BASE} both have a migration with the same number: ${pairs.join('; ')}. Give this branch's the next free number.` : null
+  }
+  const settled = (updated) => {
+    const reason = clash()
+    if (reason) fail(reason, { stage: 'migrations', updated })
+    // The answer to an earlier call can be lost on its way back, so say what
+    // still has to be checked and pushed, not only what this call did.
+    const pushed = `origin/${branch}`
+    const known = sh('git', ['rev-parse', '-q', '--verify', pushed]).status === 0
+    const waiting = known && sh('git', ['merge-base', '--is-ancestor', ref, pushed]).status !== 0
+    out({ ok: true, updated: updated || waiting, sha: sh('git', ['rev-parse', 'HEAD']).stdout })
+  }
+  if (inHead(ref)) settled(false)
+
+  const subject = config.commitStyle === 'conventional' ? `chore(loop): merge ${BASE} into ${branch}` : `Merge ${BASE} into ${branch}`
+  const message = `${subject}${config.commitTrailer ? `\n\n${config.commitTrailer}` : ''}`
+  const merged = sh('git', ['merge', '--no-ff', '-m', message, ref])
+  if (merged.status !== 0) {
+    const conflicts = lines(sh('git', ['diff', '--name-only', '--diff-filter=U']).stdout)
+    const undo = (reason, extra = {}) => {
+      sh('git', ['merge', '--abort'])
+      fail(reason, { stage: 'conflict', ...extra })
+    }
+    if (!conflicts.length) undo(`git merge failed: ${(merged.stderr || merged.stdout).slice(0, 300)}`)
+    const real = conflicts.filter((f) => !RECORDS[f])
+    if (real.length) undo(`${BASE} changed since this branch started, and these files conflict: ${real.join(', ')}.`, { conflicts: real })
+    for (const file of conflicts) {
+      // git's three versions of a conflicted file: ancestor, ours, theirs.
+      const [base, ours, theirs] = [1, 2, 3].map((n) => {
+        const r = spawnSync('git', ['show', `:${n}:${file}`], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+        return r.status === 0 ? r.stdout : ''
+      })
+      try {
+        writeFileSync(join(ROOT, file), RECORDS[file](base, ours, theirs))
+      } catch (error) {
+        undo(`${file} could not be joined: ${String(error.message).slice(0, 200)}`, { conflicts: [file] })
+      }
+    }
+    sh('git', ['add', '--', ...conflicts])
+    const done = sh('git', ['commit', '-q', '-m', message])
+    if (done.status !== 0) undo(`git commit failed: ${(done.stderr || done.stdout).slice(0, 300)}`)
+  }
+  settled(true)
 }
 
 if (command === 'pr') {
@@ -108,6 +190,8 @@ if (command === 'ci') {
   if (!pr) fail(`No open pull request from ${branch} into ${BASE}.`)
   const started = Date.now()
   for (;;) {
+    // CI can outlast abandonedLockMinutes, and waiting needs no agents.
+    touchRun(slug, { want: 1 })
     // gh exits non-zero while checks fail or are pending; its stdout still holds them.
     const r = sh('gh', ['pr', 'checks', String(pr.number), '--json', 'name,state,bucket,link'])
     let checks = []
@@ -195,6 +279,28 @@ if (command === 'merge') {
   if ((config.protectedBranches ?? []).includes(BASE)) fail(`${BASE} is a protected branch; the loop never merges into it.`)
   const pr = openPr()
   if (!pr) fail(`No open pull request from ${branch} into ${BASE}.`)
+  // One merge at a time, and only of a branch that holds everything merged
+  // before it. Changes to the loop's own records alone don't count.
+  const lock = join(LOOP_DIR, 'merge.lock')
+  const mine = { what: `merging ${branch}`, pid: process.pid, since: new Date().toISOString() }
+  for (let waited = 0; claimLock(lock, mine); waited += 2000) {
+    if (waited > 120_000) fail('Another run has been merging for 2 minutes. Try again.')
+    sleep(2000)
+  }
+  process.on('exit', () => releaseLock(lock))
+  const unfetched = fetchBase()
+  if (unfetched) fail(unfetched)
+  // GitHub merges the pushed commit, so that is the one that must hold the base.
+  const pushed = pr.headRefOid
+  if (sh('git', ['cat-file', '-e', `${pushed}^{commit}`]).status !== 0) sh('git', ['fetch', 'origin', branch, '--quiet'])
+  if (sh('git', ['cat-file', '-e', `${pushed}^{commit}`]).status !== 0) fail(`The pull request's commit ${pushed} could not be fetched, so what it holds is unknown.`)
+  const holds = sh('git', ['merge-base', '--is-ancestor', `origin/${BASE}`, pushed]).status === 0
+  const missed = lines(sh('git', ['diff', '--name-only', `${pushed}...origin/${BASE}`]).stdout).filter((f) => !f.startsWith('docs/build-loop/'))
+  if (!holds && missed.length)
+    fail(
+      `${BASE} moved after this branch was checked (${missed.slice(0, 5).join(', ')}${missed.length > 5 ? ` and ${missed.length - 5} more` : ''}), so the two have never been tested together. Hand back, or run the loop's verify again.`,
+      { behind: true },
+    )
   const merged = sh('gh', ['pr', 'merge', String(pr.number), '--merge'])
   if (merged.status !== 0) fail(`gh pr merge failed: ${merged.stderr.slice(0, 400)}`)
   const view = json('gh', ['pr', 'view', String(pr.number), '--json', 'mergeCommit,url,state'])
