@@ -269,11 +269,27 @@ const planned = {
   [A.flow === 'owner' ? 'own' : 'build']: (A.tasks || []).filter((t) => !t.skip).length,
   gate: 4,
 }
-const pre = await control(
-  `node scripts/loop/run.mjs start --slug ${SLUG} --run ${RUN_ID} --planned ${quote(planned)}${A.maxParallel ? ` --max ${Math.max(1, Math.floor(Number(A.maxParallel)) || 1)}` : ''}`,
-  'start',
-)
+const startRun = () =>
+  control(
+    `node scripts/loop/run.mjs start --slug ${SLUG} --run ${RUN_ID} --planned ${quote(planned)}${A.maxParallel ? ` --max ${Math.max(1, Math.floor(Number(A.maxParallel)) || 1)}` : ''}`,
+    'start',
+  )
+// The settings come back through an agent. One shortened them to JSON that
+// still parsed, and the run went on without its models, readiness standard and
+// risk paths. run.mjs prints a sha256 of them, worked out again here.
+const settingsWhole = (p) => Boolean(p.config && p.configSha256) && sha256(JSON.stringify(p.config)) === p.configSha256
+let pre = await startRun()
+if (pre.ok && !settingsWhole(pre)) {
+  log('The settings were changed on their way from run.mjs start. Asking once more.')
+  pre = await startRun()
+}
 if (!pre.ok) throw new Error(pre.reason || 'The preflight failed.')
+if (!settingsWhole(pre)) {
+  await control(`node scripts/loop/run.mjs finish --slug ${SLUG} --run ${RUN_ID}`, 'finish')
+  throw new Error(
+    `The settings did not arrive whole: the runner agent returned ${pre.configSha256 ? "settings that don't match the sha256 run.mjs start printed" : 'no sha256 with them'}, twice. Nothing was built. Start the run again.`,
+  )
+}
 CONFIG = { ...CONFIG, ...pre.config }
 const FLOW = (A.flow || CONFIG.flow) === 'owner' ? 'owner' : 'waves'
 // Four gates in both flows. Seven repeated each other: security and

@@ -119,7 +119,8 @@ export async function replay({ journal, args = {}, workflow, fill = 'stub' }) {
     const queue = queues.get(label)
     if (queue && queue.length) {
       answered[label] = (answered[label] ?? 0) + 1
-      return queue.shift()
+      const answer = queue.shift()
+      return label === 'control:start' ? { ...answer, value: withHash(answer.value) } : answer
     }
     filled.push(label)
     // Runs recorded before several could work at once were never asked these,
@@ -127,8 +128,16 @@ export async function replay({ journal, args = {}, workflow, fill = 'stub' }) {
     if (/^control:(slots-|update)/.test(label)) return undefined
     return fill === 'none' ? { value: null } : undefined
   }
+  // A run recorded before start printed a hash of its settings gets one here.
+  const withHash = (value) => {
+    try {
+      return { stdout: JSON.stringify(hashed(JSON.parse(value.stdout))) }
+    } catch {
+      return value
+    }
+  }
+  const { hashed, runLoop } = await import(pathToFileURL(STUBS).href)
   const fullArgs = { ...argsFrom(entries, journal), ...args }
-  const { runLoop } = await import(pathToFileURL(STUBS).href)
   const run = await runLoop(fullArgs, { recorded }, { workflow })
   const unused = [...queues].flatMap(([label, left]) => left.map(() => label))
   return { ...run, args: fullArgs, answered, filled, unused }

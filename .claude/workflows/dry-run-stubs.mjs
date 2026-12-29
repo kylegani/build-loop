@@ -7,6 +7,7 @@
 // behaviour.recorded(label, prompt) is asked first: an answer it gives
 // ({ value } or { error }) wins over the canned one. The replay answers from a
 // journal that way, and falls back to the stubs for labels the journal lacks.
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -36,6 +37,11 @@ export const START = {
   lessons: [],
   estimate: { tokens: 1, overBudget: false },
 }
+/** A preflight answer with the hash run.mjs start prints beside the settings, unless it brings its own. */
+export const hashed = (start) =>
+  start?.config && !('configSha256' in start)
+    ? { ...start, configSha256: createHash('sha256').update(JSON.stringify(start.config)).digest('hex') }
+    : start
 export const APPROVED = {
   outcome: 'merged',
   prUrl: 'u',
@@ -81,7 +87,11 @@ export function stubs(behaviour = {}) {
       }
       return { stdout: `${JSON.stringify(value, null, 2)}${behaviour.trailing ?? ''}` }
     }
-    if (l === 'control:start') return stdout(behaviour.start ?? START)
+    // behaviour.start may be a function of how many times it was asked.
+    if (l === 'control:start') {
+      const nth = state.calls.filter((c) => c === l).length
+      return stdout(hashed(typeof behaviour.start === 'function' ? behaviour.start(nth) : (behaviour.start ?? START)))
+    }
     if (l.startsWith('control:state')) {
       if (behaviour.stateThrows) throw new Error('subagent completed without calling StructuredOutput')
       return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave), context: behaviour.spent ?? 0 })

@@ -1223,6 +1223,29 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   )
 }
 
+{
+  // A runner shortened the settings to JSON that still parsed, so a run went on
+  // with no models, readiness or risk paths, and its prompts said "undefined".
+  const { readiness, models, riskPaths, ...cut } = SETTINGS
+  const whole = createHash('sha256').update(JSON.stringify(SETTINGS)).digest('hex')
+  const short = { ...START, config: cut, configSha256: whole }
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const once = await runLoop(args, { start: (n) => (n === 1 ? short : { ...START, configSha256: whole }) })
+  check(
+    'settings cut on the way are asked for again, and no prompt says undefined',
+    !once.error &&
+      once.calls.filter((c) => c === 'control:start').length === 2 &&
+      /billing|auth/.test(JSON.stringify(SETTINGS.riskPaths)) &&
+      Object.values(once.prompts).every((p) => !/\bundefined\b/.test(p)),
+  )
+  const stops = async (start) => {
+    const r = await runLoop(args, { start: () => start })
+    return r.error && /settings/i.test(r.error.message) && !r.calls.some((c) => !/^control:(start|finish)$/.test(c)) ? r : null
+  }
+  check('settings cut twice stop the run before any agent, with the reason', Boolean(await stops(short)))
+  check('settings with no hash stop the run too', Boolean(await stops({ ...START, configSha256: null })))
+}
+
 // --- Quoting -------------------------------------------------------------------------
 {
   // Task ids, sections, file names and research paths come from agents and went

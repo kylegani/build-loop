@@ -19,7 +19,8 @@
 //             this slug finished, the newest lessons not marked done, and
 //             estimate the cost. Returns the open retro proposals, and a
 //             warning for each problem a proposal names that came back in
-//             another run. Refuses a copy of the loop whose files differ
+//             another run, and a sha256 of the settings (configSha256), which
+//             the workflow checks. Refuses a copy of the loop whose files differ
 //             from what install.mjs recorded, or are missing
 //   heartbeat --slug s                     say the run is still working (the guard does
 //                                          too, on its agents' commands)
@@ -414,6 +415,8 @@ if (command === 'start') {
     ok: true,
     port,
     config: settings,
+    // An agent relays this output, so the workflow checks the settings against it.
+    configSha256: sha256(JSON.stringify(settings)),
     done,
     openFollowUps: state.followUps ?? [],
     // Task bodies only while they are short: an agent relays this output word

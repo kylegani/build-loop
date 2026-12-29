@@ -187,6 +187,17 @@ describe('run.mjs start and earlier proposals', () => {
   })
 })
 
+describe('run.mjs start and the settings it prints', () => {
+  it('prints the sha256 of its settings, so the workflow can tell when they were cut on the way', () => {
+    const r = repo({ config: { owner: 'Zoë', checks: [{ name: 'unit', command: 'test {port}' }] } })
+    r.git('checkout', '-q', '-b', 'loop/s')
+    r.write('.loop/port', '4321')
+    const { json } = startRun(r)
+    assert.equal(json.config.checks[0].command, 'test 4321')
+    assert.equal(json.configSha256, sha256(JSON.stringify(json.config)))
+  })
+})
+
 describe('run.mjs proposals --close', () => {
   it('closes proposals with what closed them, and marks their lessons done', () => {
     const r = repo({ files: { 'docs/build-loop/lessons.md': '- 2026-12-01: Copy findings stayed open because no fix task owned them.\n- 2026-12-01: another lesson\n' } })
