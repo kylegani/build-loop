@@ -1,8 +1,9 @@
 // Tests for scripts/loop/run.mjs on a throwaway repository.
 //   node --test scripts/loop/run.test.mjs
 import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import { loopFileHash, MANIFEST } from './lib/loop-config.mjs'
@@ -78,6 +79,42 @@ describe('run.mjs state, gate records', () => {
     const state = JSON.parse(readFileSync(join(r.root, 'docs/build-loop/runs/s/state.json'), 'utf8'))
     assert.equal(state.gates.access.sha, 'def5678')
     assert.equal(state.gates.words.sha, 'abc1234')
+  })
+})
+
+describe('run.mjs commit', () => {
+  it("commits the run's spec, task graph and research, and nothing else", () => {
+    const r = repo()
+    r.write('docs/build-loop/runs/s/spec.md', 'spec')
+    r.write('docs/build-loop/runs/s/tasks.json', '[]')
+    r.write('docs/build-loop/runs/other/spec.md', "another run's")
+    r.write('docs/build-loop/research/s/a.md', 'decision')
+    r.write('docs/build-loop/research/other/b.md', "another run's")
+    r.write('notes.txt', 'work in progress')
+    r.write('staged.txt', 'staged by someone')
+    r.git('add', 'staged.txt')
+    const result = r.run('run.mjs', ['commit', '--slug', 's'])
+    assert.deepEqual([result.json?.ok, result.json?.committed], [true, true], result.stdout + result.stderr)
+    assert.equal(r.git('show', '--name-only', '--format=', 'HEAD').split('\n').join(' '), 'docs/build-loop/research/s/a.md docs/build-loop/runs/s/spec.md docs/build-loop/runs/s/tasks.json')
+    assert.deepEqual(r.git('status', '--porcelain', '-uall').split('\n').map((l) => l.trim().split(/\s+/)[1]).sort(), [
+      'docs/build-loop/research/other/b.md',
+      'docs/build-loop/runs/other/spec.md',
+      'notes.txt',
+      'staged.txt',
+    ])
+  })
+
+  it('commits a spec that came with no research', () => {
+    const r = repo()
+    r.write('docs/build-loop/runs/s/spec.md', 'spec')
+    assert.equal(r.run('run.mjs', ['commit', '--slug', 's']).json?.committed, true)
+    assert.equal(r.git('status', '--porcelain'), '')
+  })
+
+  it('answers ok with nothing to commit, and refuses a slug that leaves the folder', () => {
+    const r = repo()
+    assert.deepEqual([r.run('run.mjs', ['commit', '--slug', 's']).json?.committed], [false])
+    assert.equal(r.run('run.mjs', ['commit', '--slug', '..']).json?.ok, false)
   })
 })
 
@@ -184,6 +221,165 @@ describe('run.mjs start and earlier proposals', () => {
     const r = repo({ files: { 'docs/build-loop/lessons.md': '- 2026-12-01: still open\n- [done] 2026-12-02: has a check now\n' } })
     r.git('checkout', '-q', '-b', 'loop/s')
     assert.deepEqual(startRun(r).json.lessons, ['- 2026-12-01: still open'])
+  })
+})
+
+describe('run.mjs start and the answer it prints', () => {
+  it('prints the sha256 of its whole answer, so the workflow can tell when any of it was cut on the way', () => {
+    const r = repo({ config: { owner: 'Zoë', checks: [{ name: 'unit', command: 'test {port}' }] } })
+    r.git('checkout', '-q', '-b', 'loop/s')
+    r.write('.loop/port', '4321')
+    const { json, stdout } = startRun(r)
+    // Bash cuts output at 30,000 characters, and an agent copies all of this.
+    assert.equal(stdout.trim(), JSON.stringify(json), 'start pads its answer')
+    assert.equal(json.config.checks[0].command, 'test 4321')
+    const { answerSha256, ...answer } = json
+    for (const read of ['config', 'done', 'openFollowUps', 'pendingTasks', 'pendingTaskIds', 'unfinishedTaskIds', 'graph', 'gates', 'lessons', 'openProposals', 'warnings', 'estimate'])
+      assert.ok(read in answer, `start no longer prints ${read}`)
+    assert.equal(answerSha256, sha256(JSON.stringify(answer)))
+  })
+})
+
+// A run once slept with the Mac: a wait of 9 minutes came back after 6 hours.
+describe('run.mjs start keeps a Mac awake', { skip: process.platform !== 'darwin' && 'macOS only' }, () => {
+  // A stand-in for caffeinate that notes its arguments and ends with the process it is tied to.
+  const FAKE = `#!/usr/bin/env node
+require('node:fs').appendFileSync('LOG', process.pid + ' ' + process.argv.slice(2).join(' ') + '\\n')
+const tied = Number(process.argv[process.argv.indexOf('-w') + 1])
+setInterval(() => { try { process.kill(tied, 0) } catch { process.exit(0) } }, 100)`
+  const awakeRepo = (config = {}) => {
+    const r = repo({ config: { keepAwake: true, ...config } })
+    const log = join(r.root, '.loop/caffeinate.log')
+    // .loop/bin comes first on every fixture's PATH.
+    r.write('.loop/bin/caffeinate', FAKE.replace('LOG', log))
+    chmodSync(join(r.root, '.loop/bin/caffeinate'), 0o755)
+    r.git('checkout', '-q', '-b', 'loop/s')
+    return { r, start: () => r.run('run.mjs', ['start', '--slug', 's', '--run', 'r1']), lines: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []) }
+  }
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const soon = async (test) => {
+    for (let i = 0; i < 120 && !test(); i++) await new Promise((done) => setTimeout(done, 100))
+    return test()
+  }
+
+  it('from start to finish, once however often start is asked, and leaves nothing behind', async () => {
+    const { r, start, lines } = awakeRepo()
+    assert.equal(start().json?.ok, true)
+    assert.ok(await soon(() => lines().length === 1), 'caffeinate never started')
+    assert.equal(start().json?.ok, true)
+    const [pid, , , keeper] = lines()[0].split(' ').map(Number)
+    assert.match(lines()[0], /^\d+ -i -w \d+$/)
+    assert.ok(alive(pid) && alive(keeper))
+    r.run('run.mjs', ['finish', '--slug', 's', '--run', 'r1'])
+    assert.ok(await soon(() => !alive(pid) && !alive(keeper)), 'it was left behind after finish')
+    assert.equal(lines().length, 1)
+  })
+
+  const ended = [
+    ['nothing was heard from the run for 2 hours', { heartbeat: new Date(Date.now() - 121 * 60_000).toISOString() }],
+    ['the session that started the run ended', { pid: spawnSync('true').pid }],
+    ['its record has no process and no heartbeat', { pid: undefined, heartbeat: undefined }],
+    ["its record's heartbeat can't be read", { pid: undefined, heartbeat: 'soon' }],
+  ]
+  for (const [why, change] of ended) it(`until ${why}, when it ended without finish`, async () => {
+    const { r, start, lines } = awakeRepo()
+    assert.equal(start().json?.ok, true)
+    assert.ok(await soon(() => lines().length === 1), 'caffeinate never started')
+    const file = join(r.root, '.loop/active/s.json')
+    r.write('.loop/active/s.json', JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), ...change }))
+    assert.ok(await soon(() => !alive(Number(lines()[0].split(' ')[0]))), 'it holds a Mac awake for a dead run')
+  })
+
+  it('not when the project turned it off', async () => {
+    const { start, lines } = awakeRepo({ keepAwake: false })
+    assert.equal(start().json?.ok, true)
+    await new Promise((done) => setTimeout(done, 1000))
+    assert.deepEqual(lines(), [])
+  })
+})
+
+// finish once stopped every heavy or polling process of its session: the
+// lead's own test run, and work in other folders.
+describe('run.mjs finish', () => {
+  const started = []
+  after(() => started.forEach((child) => child.kill('SIGKILL')))
+  /**
+   * A repo with the worktree of run s and a process per row, each listed by
+   * the stand-in ps as this session's child (this test poses as Claude) and by
+   * the stand-in lsof in the folder given, when one is.
+   */
+  const finishBeside = (rows) => {
+    const r = repo()
+    r.git('worktree', 'add', '-q', '-b', 'loop/s', join(r.root, '.claude/worktrees/loop-s'))
+    symlinkSync(join(r.root, '.claude/worktrees/loop-s'), join(r.root, 'link'))
+    const children = rows.map(({ folder, shown, command }) => {
+      if (folder) mkdirSync(join(r.root, folder), { recursive: true })
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+      started.push(child)
+      return { child, folder, shown, command, ended: new Promise((done) => child.on('exit', (code, signal) => done(signal))) }
+    })
+    r.write('.loop/bin/ps.txt', [`${process.pid} 1 /usr/local/bin/claude`, ...children.map((c) => `${c.child.pid} ${process.pid} ${c.command}`)].join('\n'))
+    r.write('.loop/bin/lsof.txt', children.filter((c) => c.folder || c.shown !== undefined).map((c) => `p${c.child.pid}\nfcwd\nn${c.shown ?? join(r.root, c.folder)}`).join('\n'))
+    const finish = (script = '.claude/worktrees/loop-s/scripts/loop/run.mjs') => {
+      const { stdout, stderr } = r.sh('node', [join(r.root, script), 'finish', '--slug', 's', '--run', 'r1'], { cwd: join(r.root, '.claude/worktrees/loop-s') })
+      assert.ok(stdout, stderr)
+      return JSON.parse(stdout)
+    }
+    /** Which rows were stopped. A signal already sent arrives well inside a second. */
+    const stopped = () =>
+      Promise.all(children.map((c) => Promise.race([c.ended, new Promise((done) => setTimeout(done, 1000, null))]))).then((all) => all.map((signal) => signal === 'SIGTERM'))
+    return { r, children, finish, stopped }
+  }
+  const heavy = 'node scripts/loop/shoot.mjs --routes /'
+  const polling = 'sh -c until curl -s localhost; do sleep 1; done'
+
+  it("sees none of this machine's processes in a test, unless the test lists them", () => {
+    const r = repo()
+    for (const name of ['ps', 'lsof']) assert.deepEqual(r.sh(name, ['-p', String(process.pid)]), { status: 0, stdout: '', stderr: '' })
+  })
+
+  it("stops what the run's agents left in its worktree, also when it is named through a link", async () => {
+    const { r, children, finish, stopped } = finishBeside([
+      { folder: '.claude/worktrees/loop-s/app', command: heavy },
+      { folder: 'link', command: polling },
+      { folder: '.claude/worktrees/loop-s', command: 'node something-light.mjs' },
+    ])
+    const json = finish()
+    assert.deepEqual(await stopped(), [true, true, false])
+    assert.deepEqual([json.killed.length, json.leftRunning], [2, []])
+    const asked = readFileSync(join(r.root, '.loop/bin/lsof.asked'), 'utf8')
+    assert.ok(!asked.includes(String(children[2].child.pid)), 'it read the folder of a process it would not stop')
+  })
+
+  it('leaves the same commands alone in any other folder, whichever checkout it runs from', async () => {
+    const { finish, stopped } = finishBeside([
+      { folder: 'elsewhere', command: heavy },
+      { folder: '.claude/worktrees/loop-s2', command: heavy },
+      { folder: '.', command: polling },
+    ])
+    for (const script of [undefined, 'scripts/loop/run.mjs']) assert.deepEqual([finish(script).killed, await stopped()], [[], [false, false, false]])
+  })
+
+  it('leaves a process alone when its folder cannot be read, and names it', async () => {
+    const { r, children, finish, stopped } = finishBeside([
+      { command: heavy },
+      { folder: '.claude/worktrees/loop-s', command: heavy },
+      // finish runs in the worktree, where an empty or relative name would point.
+      { shown: '', command: heavy },
+      { shown: 'app (Permission denied)', command: heavy },
+    ])
+    mkdirSync(join(r.root, '.claude/worktrees/loop-s/app (Permission denied)'))
+    const json = finish()
+    assert.deepEqual(await stopped(), [false, true, false, false])
+    assert.equal(json.leftRunning?.length, 3)
+    assert.match(json.leftRunning[0], new RegExp(`^${children[0].child.pid} node scripts/loop/shoot\\.mjs.*folder`))
   })
 })
 

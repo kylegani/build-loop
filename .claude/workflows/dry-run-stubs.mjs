@@ -7,6 +7,7 @@
 // behaviour.recorded(label, prompt) is asked first: an answer it gives
 // ({ value } or { error }) wins over the canned one. The replay answers from a
 // journal that way, and falls back to the stubs for labels the journal lacks.
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -36,6 +37,11 @@ export const START = {
   lessons: [],
   estimate: { tokens: 1, overBudget: false },
 }
+/** A preflight answer with the hash of all of it that run.mjs start prints, unless it brings its own. */
+export const hashed = (start) =>
+  start?.config && !('answerSha256' in start)
+    ? { ...start, answerSha256: createHash('sha256').update(JSON.stringify(start)).digest('hex') }
+    : start
 export const APPROVED = {
   outcome: 'merged',
   prUrl: 'u',
@@ -81,9 +87,16 @@ export function stubs(behaviour = {}) {
       }
       return { stdout: `${JSON.stringify(value, null, 2)}${behaviour.trailing ?? ''}` }
     }
-    if (l === 'control:start') return stdout(behaviour.start ?? START)
+    // behaviour.start may be a function of how many times it was asked.
+    if (l === 'control:start') {
+      const nth = state.calls.filter((c) => c === l).length
+      return stdout(hashed(typeof behaviour.start === 'function' ? behaviour.start(nth) : (behaviour.start ?? START)))
+    }
     if (l.startsWith('control:state')) {
       if (behaviour.stateThrows) throw new Error('subagent completed without calling StructuredOutput')
+      // behaviour.stateRefused: whether run.mjs refuses this save's payload, by label and how often it was asked.
+      if (behaviour.stateRefused?.(l, state.calls.filter((c) => c === l).length))
+        return stdout({ ok: false, reason: `.loop/x.json doesn't match --sha256 abc, so it was changed on the way. Nothing was saved; write the payload again.` })
       return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave), context: behaviour.spent ?? 0 })
     }
     // behaviour.slots answers the nth question about how many agents may run;
@@ -95,16 +108,19 @@ export function stubs(behaviour = {}) {
       return stdout({ ok: true, stopped: false, level: 'grow', reason: 'r', slots: 99, ...(typeof answer === 'number' ? { slots: answer } : answer) })
     }
     // behaviour.update: what taking in the base branch answers, by label.
-    if (/^control:update/.test(l)) return stdout(behaviour.update?.(l) ?? { ok: true, updated: false })
+    if (/^control:update/.test(l)) return stdout(behaviour.update?.(l, state) ?? { ok: true, updated: false })
+    if (l === 'control:commit-records') return stdout({ ok: true, committed: true })
     if (l === 'control:finish') return stdout({ ok: true, killed: [] })
     if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
+    // behaviour.outside: what the checks run outside the sandbox answer.
+    if (/^control:checks.*-outside$/.test(l)) return stdout(behaviour.outside ?? { ok: true, failures: [], passed: ['build'], skipped: [] })
     if (l.startsWith('control:checks')) {
       if (behaviour.busy && checksRun < behaviour.busy) {
         checksRun += 1
         return stdout({ ok: false, busy: true, failures: [], note: 'the machine is busy' })
       }
       checksRun += 1
-      const failing = behaviour.checksFail === 'always' || (behaviour.checksFail === 'once' && checksRun === 1)
+      const failing = behaviour.checksFail === 'always' || (typeof behaviour.checksFail === 'function' && behaviour.checksFail(l)) || (behaviour.checksFail === 'once' && checksRun === 1)
       return stdout(
         failing
           ? { ok: false, failures: [{ check: 'typecheck', output: 'error TS2322 in src/x.ts' }], passed: [], skipped: [] }
@@ -143,6 +159,7 @@ export function stubs(behaviour = {}) {
       if (behaviour.owner) return behaviour.owner(id, l)
       return { tasks: [built(id)], checks: 'checks pass' }
     }
+    if (l.startsWith('review:') && behaviour.review) return behaviour.review(l)
     if (l.startsWith('review:')) return { gate: 'review', pass: !behaviour.reviewFinds, summary: 's', findings: behaviour.reviewFinds ? [finding] : [] }
     if (l === 'spec' && behaviour.spec) return behaviour.spec(prompt)
     if (l.startsWith('build:')) {
@@ -165,7 +182,8 @@ export function stubs(behaviour = {}) {
     // A fix task is built like any task and returns the build schema.
     if (/^fix:r\d+-\d+(-retry)?$/.test(l)) return behaviour.fix ? behaviour.fix(l) : built(l)
     if (l.startsWith('fix')) return { fixed: [], notFixed: [], changedFiles: [] }
-    if (l === 'document') return { recorded: [], reportPath: 'r', report: behaviour.reportText ?? 'r' }
+    // behaviour.document reads the prompt, because the open items' ids are in it.
+    if (l === 'document') return { recorded: [], reportPath: 'r', report: behaviour.reportText ?? 'r', ...behaviour.document?.(prompt) }
     if (l === 'control:save-report' || l === 'control:handback-save') return stdout({ ok: true, committed: true })
     if (l === 'control:handback-comment') return stdout({ ok: true, url: 'https://github.com/x/pull/1' })
     if (l.startsWith('approve')) return behaviour.approve ? behaviour.approve(l) : APPROVED

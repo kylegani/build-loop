@@ -12,9 +12,21 @@
 //   node scripts/loop/shoot.mjs --scroll-to "Billing address" --routes "/settings as admin"
 //
 // Roles are the keys of screens.roles; each maps to a Playwright storage
-// state file (a saved session) or null for signed out.
+// state file (a saved session) or null for signed out. When starting the
+// server ends the saved sessions (it empties the test database, say), set
+// screens.signIn to the command that saves them again. It runs once the server
+// answers and before the shots, with LOOP_PORT, and the shoot fails when it does.
 //
-// {port} in screens.baseUrl, screens.start and screens.command is the
+// A shot by a role with a saved session has to end at the route asked for. One
+// that lands elsewhere, such as the sign-in page, fails the shoot and is left
+// out of shots. A route that redirects on purpose names its end:
+//
+//   node scripts/loop/shoot.mjs --routes "/settings/old as admin ends at /settings"
+//
+// The whole script stops itself after screens.limitMinutes (20 when unset),
+// and stops the server it started however it ends.
+//
+// {port} in screens.baseUrl, start, signIn and command is the
 // worktree's own port (.loop/port, written by `run.mjs worktree`; picked here
 // when there is none), also passed as LOOP_PORT. When screens.start is set,
 // this script starts the server itself, waits for it, and stops it after. If
@@ -27,11 +39,12 @@
 // When screens.command is set, that command is run instead, with LOOP_SHOTS
 // (the routes as JSON), LOOP_SHOTS_OUT (the folder), LOOP_SHOTS_SCROLL_TO and
 // LOOP_PORT in its environment; it must write report.json there in the shape
-// below.
+// below, and signs in by itself. An entry with url (where the page ended) is
+// held to its route like the built-in shots.
 //
 // Prints { ok, out, shots: [file], problems: [text] }: a page that answers
 // with an error status, logs a browser error or scrolls sideways is a
-// problem, and the UI gate reports each one. A refusal prints
+// problem, and the UI gate reports each one. A shoot that failed prints
 // { ok: false, reason, problems: [reason] }.
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -45,19 +58,36 @@ const arg = (name) => {
   const i = process.argv.indexOf(`--${name}`)
   return i === -1 ? undefined : process.argv[i + 1]
 }
-// out() exits the process, so it stops a server this script started first.
-let server = null
-const stopServer = () => {
-  if (!server) return
-  try {
-    process.kill(-server.pid, 'SIGTERM')
-  } catch {
-    // already gone
-  }
-  server = null
+// Everything this script starts gets a process group of its own, so what a
+// command starts in turn stops with it. The exit event covers every end but a
+// kill -9: out(), an error, the time limit and a signal.
+const groups = new Set()
+const stopAll = () => {
+  for (const pid of groups)
+    try {
+      process.kill(-pid, 'SIGTERM')
+    } catch {
+      // already gone
+    }
+  groups.clear()
 }
+process.on('exit', stopAll)
+for (const [signal, code] of [['SIGHUP', 129], ['SIGINT', 130], ['SIGTERM', 143]]) process.on(signal, () => process.exit(code))
+const start = (command, options) => {
+  const child = spawn(command, { cwd: ROOT, shell: true, detached: true, ...options })
+  groups.add(child.pid)
+  return child
+}
+/** Runs a command to its end without holding up the time limit: { code, output }. */
+const run = (command, env) =>
+  new Promise((done) => {
+    const child = start(command, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...portEnv, ...env } })
+    let output = ''
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => (output += chunk))
+    child.on('close', (code) => done({ code: code ?? 1, output }))
+  })
 const out = (value) => {
-  stopServer()
+  stopAll()
   console.info(JSON.stringify(value, null, 2))
   process.exit(0)
 }
@@ -69,6 +99,11 @@ const port =
 if (usesPort(config) && !port)
   out({ ok: false, reason: 'The screens settings use {port}, and no free port was found for this checkout.' })
 const screens = screensWithPort(config.screens, port)
+const limit = screens.limitMinutes ?? 20
+setTimeout(() => {
+  const reason = `The shoot took longer than ${limit} minutes (screens.limitMinutes), so it was stopped. Shoot fewer routes at a time.`
+  out({ ok: false, reason, problems: [reason] })
+}, limit * 60_000).unref()
 const portEnv = port ? { LOOP_PORT: String(port) } : {}
 const roles = screens.roles ?? { anonymous: null }
 const firstRole = Object.keys(roles)[0] ?? 'anonymous'
@@ -77,8 +112,9 @@ const routes = (arg('routes') ?? '')
   .map((s) => s.trim())
   .filter(Boolean)
   .map((entry) => {
-    const [path, role] = entry.split(/\s+as\s+/)
-    return { path: path.trim(), role: (role ?? firstRole).trim() }
+    const [shown, end] = entry.split(/\s+ends at\s+/)
+    const [path, role] = shown.split(/\s+as\s+/)
+    return { path: path.trim(), role: (role ?? firstRole).trim(), ...(end ? { end: end.trim() } : {}) }
   })
 if (!routes.length) out({ ok: false, reason: 'Pass --routes "/path as role,...".' })
 const unknown = routes.filter((r) => !(r.role in roles))
@@ -138,6 +174,9 @@ async function builtIn() {
       reason:
         "Playwright isn't installed in this repo, so the built-in screenshots can't run. Install it, or set screens.command to the project's own screenshot command.",
     })
+  const lost = [...new Set(routes.map((r) => roles[r.role]).filter((file) => file && !existsSync(join(ROOT, file))))]
+  if (lost.length)
+    out({ ok: false, reason: `No saved session at ${lost.join(', ')}, so nothing was shot signed in. Set screens.signIn to the command that saves it.` })
   const widths = screens.widths ?? [1440, 375]
   const themes = screens.themes ?? ['light', 'dark']
   const browser = await chromium.launch()
@@ -181,7 +220,7 @@ async function builtIn() {
             `${route.role}${route.path.replace(/[^\w]+/g, '-').replace(/-$/, '') || '-home'}-${width}-${theme}.png`,
           )
           await page.screenshot({ path: file, animations: 'disabled' }).catch(() => {})
-          report.push({ path: route.path, role: route.role, width, theme, file, status, errors, sidewaysScroll })
+          report.push({ ...route, url: page.url(), width, theme, file, status, errors, sidewaysScroll })
           await context.close()
         }
   } finally {
@@ -192,15 +231,9 @@ async function builtIn() {
 
 try {
   if (screens.command) {
-    const r = spawnSync(screens.command, {
-      cwd: ROOT,
-      shell: true,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, ...portEnv, LOOP_SHOTS: JSON.stringify(routes), LOOP_SHOTS_OUT: dir, LOOP_SHOTS_SCROLL_TO: scrollTo },
-    })
+    const { output } = await run(screens.command, { LOOP_SHOTS: JSON.stringify(routes), LOOP_SHOTS_OUT: dir, LOOP_SHOTS_SCROLL_TO: scrollTo })
     if (!existsSync(join(dir, 'report.json')))
-      out({ ok: false, reason: `No screenshots were taken. The command said:\n${`${r.stdout}${r.stderr}`.slice(-2000)}` })
+      out({ ok: false, reason: `No screenshots were taken. The command said:\n${output.slice(-2000)}` })
   } else {
     const already = await answers(screens.baseUrl)
     if (already && screens.start) {
@@ -210,29 +243,54 @@ try {
     if (!already) {
       if (!screens.start)
         out({ ok: false, reason: `Nothing answers at ${screens.baseUrl} and screens.start isn't set.` })
-      server = spawn(screens.start, { cwd: ROOT, shell: true, detached: true, stdio: 'ignore', env: { ...process.env, ...portEnv } })
+      const server = start(screens.start, { stdio: 'ignore', env: { ...process.env, ...portEnv } })
       let exited = null
       server.on('exit', (code) => (exited = code ?? 'a signal'))
       const until = Date.now() + 180000
       while (exited === null && !(await answers(screens.baseUrl)) && Date.now() < until) await sleep(2000)
-      if (exited !== null) {
-        server = null
+      if (exited !== null)
         out({ ok: false, reason: `"${screens.start}" exited with ${exited} before anything answered at ${screens.baseUrl}.` })
-      }
       if (!(await answers(screens.baseUrl)))
         out({ ok: false, reason: `Started "${screens.start}" but nothing answered at ${screens.baseUrl} within 3 minutes.` })
+    }
+    if (screens.signIn) {
+      const { code, output } = await run(screens.signIn)
+      if (code !== 0) {
+        const reason = `screens.signIn ("${screens.signIn}") exited with ${code}, so nothing was shot. It said:\n${output.slice(-2000)}`
+        out({ ok: false, reason, problems: [reason] })
+      }
     }
     await builtIn()
   }
 } finally {
-  stopServer()
+  stopAll()
 }
 
 const report = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'))
 if (!report.length) out({ ok: false, reason: 'No screenshots were taken: report.json is empty.' })
-const problems = report.flatMap((s) => [
-  ...(s.status && s.status >= 400 ? [`${s.role} ${s.path} answered ${s.status}`] : []),
-  ...(s.sidewaysScroll ? [`${s.role} ${s.path} scrolls sideways at ${s.width}px (${s.theme})`] : []),
-  ...(s.errors ?? []).map((e) => `${s.role} ${s.path} at ${s.width}px (${s.theme}) logged: ${e}`),
-])
-out({ ok: true, out: dir, shots: report.map((s) => s.file), problems: [...new Set(problems)] })
+// Where each shot should have ended: the route's own end, else the route
+// itself for a role with a saved session. A page that never loaded has no
+// address to compare, and its error is a problem below.
+const pathOf = (url) => new URL(url, screens.baseUrl).pathname.replace(/(.)\/$/, '$1')
+const landedElsewhere = (s) => {
+  const wanted = s.end ?? (roles[s.role] ? s.path : null)
+  return wanted && /^https?:/.test(s.url ?? '') && pathOf(s.url) !== pathOf(wanted) ? `${s.role} ${s.path} landed on ${pathOf(s.url)}, not ${pathOf(wanted)}` : null
+}
+const elsewhere = [...new Set(report.map(landedElsewhere).filter(Boolean))]
+const problems = [
+  ...elsewhere,
+  ...report.flatMap((s) => [
+    ...(s.status && s.status >= 400 ? [`${s.role} ${s.path} answered ${s.status}`] : []),
+    ...(s.sidewaysScroll ? [`${s.role} ${s.path} scrolls sideways at ${s.width}px (${s.theme})`] : []),
+    ...(s.errors ?? []).map((e) => `${s.role} ${s.path} at ${s.width}px (${s.theme}) logged: ${e}`),
+  ]),
+]
+out({
+  ok: !elsewhere.length,
+  ...(elsewhere.length
+    ? { reason: `These shots don't show the route asked for, so they prove nothing about it: ${elsewhere.join('; ')}. If a session ended, set screens.signIn. If the route redirects on purpose, add "ends at <path>" to it.` }
+    : {}),
+  out: dir,
+  shots: report.filter((s) => !landedElsewhere(s)).map((s) => s.file),
+  problems: [...new Set(problems)],
+})

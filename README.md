@@ -14,13 +14,14 @@ One agent building a small change works well. When I had several agents build so
 - A task counted as done when the agent said so, with nothing checking it. Your own checks now run as scripts before any reviewer starts. The spec lists acceptance statements, which are checkable sentences that say what done means. A tests reviewer has to name the test behind each one, and a statement with no test fails the review.
 - The quickest way for a fixer to make a check pass is to loosen the test or raise a threshold. Fixers aren't allowed to. A change to a test's expectation, a baseline or a budget is reported as a decision for you instead.
 - Seven builders running at once used up a usage allowance before any of them reported back. The loop now starts with two agents and sets the number from how close the account is to its 5-hour and weekly limits, across every run at work, and each role gets the cheapest model that does its job well. Each builder starts from a short reading file instead of exploring the repo, and stops after a set number of tool calls. The whole run pauses when it reaches a token budget, and running it again with the same name picks up where it stopped.
-- Test suites, dev servers and builds ran side by side until the machine slowed and commands timed out. An agent that waited with a sleep loop left that loop running after the agent had finished. Now only some roles may start servers, test runs and builds, one at a time, under a lock. The guard refuses sleep loops. When a run ends, it stops anything its own agents left running. It never touches a server you started yourself.
+- Test suites, dev servers and builds ran side by side until the machine slowed and commands timed out. An agent that waited with a sleep loop left that loop running after the agent had finished. Now only some roles may start servers, test runs and builds, one at a time, under a lock. The guard refuses sleep loops. When a run ends, it stops what its own agents left running in its worktree. It never touches a server you started yourself, or work in any other folder.
 - An agent with a shell can push to main or throw work away. The guard hook refuses pushes to protected branches, force pushes, `git stash`, `git reset --hard`, and any deploy or production command you list, for every agent in the loop. Only the approver can push or merge. Your own Claude Code session is never blocked.
 - A risky change could be merged with nobody looking at it. Any change to files you've marked as risky, such as auth, permissions or billing, comes back to you. So does a migration that changes existing rows, a decision nobody has made, or a check that still fails. The approver can add reasons to give a change back, but it can't remove one.
 - Builders spent most of their tokens searching the code for what calls what, and one builder read 7.7M tokens of context. With [graphify](https://github.com/Graphify-Labs/graphify) installed, the loop builds a graph of the code on the run's branch, and each builder's reading says what uses its files and what they import. Asking agents to use the graph didn't change the habit, in a prompt or through a hook that stopped their searches: one feature made 27 graph queries against 1,419 searches over six runs. So the graph only feeds the reading file now.
 - One fixer per file meant ten fixers and 9.3M tokens to change a few lines each. Findings now group by the task that owns the file, else by folder, with at most three fixers a round.
 - A run split into a spec first and the build later lost its task graph, and built one task of seven. The spec now saves the task graph to a file, a run that stops before the build returns it, and the next run takes it as an argument. The gates, docs and approver had then run over that one task and read about 25M tokens, so verify and approve now wait until every planned task is built.
 - A unit test with a timer failed in a file the change never touched, and a fixer went after it. The check script can now rerun only the failing test files once, and a pass there counts as flaky, not failed.
+- Finished work reached me with nothing reviewed. Once a follow-up nobody had built stopped the checks and gates, once an uncommitted research file did, and once a script was cut off after 2 minutes. An unbuilt follow-up no longer stops them, the loop commits its own research, and slow scripts get the time they need. If no gate ran, the first line of the hand-back says so and why.
 - The same mistakes came back in the next run. Each run now ends with a retro that writes one-line lessons, and the next run reads them. The retro proposes each improvement as something the loop can check: a test of the loop itself, a guard rule or a setting.
 
 ## How a run goes
@@ -98,7 +99,7 @@ The defaults are in `scripts/loop/lib/loop.defaults.json`, each with the reason 
 | `flow` | `"waves"` (the default) or `"owner"` |
 | `approve.mode` | `"hand-back"` (never merges) or `"merge"` |
 | `riskPaths` | Files that always come to you, grouped by area |
-| `checks`, `builderChecks` | Your checks, and the quick ones a builder runs on its own files. A check can rerun only its failing test files once (`rerunFailed`) |
+| `checks`, `builderChecks` | Your checks, and the quick ones a builder runs on its own files. A check can rerun only its failing test files once (`rerunFailed`), or run outside Claude Code's sandbox (`outsideSandbox`, below) |
 | `maxFixers` | The most fixers in one round of the waves flow |
 | `graph` | Build and read the code graph when graphify is installed (on by default) |
 | `worktree` | Files to copy into a run's worktree, large folders to link, and the install command |
@@ -106,7 +107,38 @@ The defaults are in `scripts/loop/lib/loop.defaults.json`, each with the reason 
 | `models`, `strongWhen` | The model each role uses, and when a role moves to a stronger one |
 | `agents` | How many runs work at once, how many agents they share, and the percentages of the 5-hour and weekly limits at which they slow down, wind down and pause |
 | `maxParallel`, `budgetTokens`, `softCaps` | How many agents a run starts with, the token budget per run, and the tool calls each role (or one label, such as `gate:ui`) makes before it reports |
-| `screens`, `design` | How screenshots are taken, and where design references come from |
+| `screens`, `design` | How screenshots are taken (below), and where design references come from |
+| `commitTrailer` | A line every commit ends with. Empty means none, and agents are told so |
+| `keepAwake` | On macOS, keep the Mac from sleeping while a run works (on by default) |
+
+### A check that can't run in the sandbox
+
+Some checks fail inside Claude Code's sandbox whatever the code is like, such as a build that reads an env file the sandbox hides. Mark them:
+
+```json
+"checks": [
+  { "name": "lint", "command": "npm run lint" },
+  { "name": "build", "command": "npm run build", "outsideSandbox": true }
+]
+```
+
+`checks.mjs` leaves these out of its usual call and runs them alone when called with `--outside-sandbox`. Agents are told to turn the sandbox off for that one command and no other. If the sandbox still refuses the check, the loop reports that it could not run here. It doesn't count as a failure of the code, and no fixer starts for it. Your permission settings still apply, so allow the command if you don't want to be asked.
+
+### Screenshots of signed-in screens
+
+`screens.roles` names a saved session for each role. If `screens.start` empties your test database, those sessions stop working, so name the command that saves them again:
+
+```json
+"screens": {
+  "baseUrl": "http://localhost:{port}",
+  "start": "npm run serve:test",
+  "signIn": "node e2e/save-sessions.mjs",
+  "roles": { "admin": "e2e/.auth/admin.json", "anonymous": null },
+  "limitMinutes": 20
+}
+```
+
+`signIn` runs once the server answers and before the first shot, with the port in `LOOP_PORT`. A signed-in shot that lands on another page, such as the sign-in page, fails and names the route. For a route that redirects on purpose, say where it ends: `"/settings/old as admin ends at /settings"`. The script stops itself and its server after `limitMinutes`.
 
 ## Cost
 
@@ -133,7 +165,7 @@ To wait for the lock instead of exiting, pass a wait time: `takeHeavyLock('the e
 node scripts/loop/self-check.mjs
 ```
 
-The self-check confirms every loop script parses, then runs the dry run (the real workflow with stub agents in place of Claude: 88 checks, no tokens spent) and the guard's tests. Run it before and after you change the loop.
+The self-check confirms every loop script parses, then runs the dry run (the real workflow with stub agents in place of Claude: 223 checks, no tokens spent) and the guard's tests. Run it before and after you change the loop.
 
 ## License
 

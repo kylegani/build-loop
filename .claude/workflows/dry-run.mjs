@@ -16,7 +16,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { APPROVED, SETTINGS, START, built, finding, runLoop } from './dry-run-stubs.mjs'
+import { APPROVED, SETTINGS, START, built, finding, hashed, runLoop } from './dry-run-stubs.mjs'
 
 const task = (id, more = {}) => ({
   id,
@@ -1221,6 +1221,414 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
     "a payload's sha256 goes in the prompt and on the command line",
     json.includes('Café') && command.endsWith(` --sha256 ${hex}`) && p.split(hex).length === 3,
   )
+}
+
+{
+  // A runner shortened the settings to JSON that still parsed, so a run went on
+  // with no models, readiness or risk paths, and its prompts said "undefined".
+  const { readiness, models, riskPaths, ...cut } = SETTINGS
+  const short = { ...hashed(START), config: cut }
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const again = await runLoop(args, { start: (n) => (n < 3 ? short : START) })
+  check(
+    'settings cut on the way are asked for again, up to three times in all, and no prompt says undefined',
+    !again.error &&
+      again.calls.filter((c) => c === 'control:start').length === 3 &&
+      /billing|auth/.test(JSON.stringify(SETTINGS.riskPaths)) &&
+      Object.values(again.prompts).every((p) => !/\bundefined\b/.test(p)),
+  )
+  const stops = async (start) => {
+    const r = await runLoop(args, { start: () => start })
+    return r.error && /did not arrive whole/.test(r.error.message) && !r.calls.some((c) => !/^control:(start|finish)$/.test(c)) ? r : null
+  }
+  check('settings cut three times stop the run before any agent, with the reason', Boolean(await stops(short)))
+  check('settings with no hash stop the run too', Boolean(await stops({ ...START, answerSha256: null })))
+  // Everything else the loop reads from the answer is held to the same.
+  const full = hashed({
+    ...START,
+    done: ['z'],
+    openFollowUps: [{ file: 'lib/x.ts', change: 'c', from: 'z' }],
+    pendingTasks: [task('follow-1', { followUp: true })],
+    pendingTaskIds: ['follow-1'],
+    unfinishedTaskIds: ['y'],
+    graph: true,
+    gates: { access: { sha: 'abc1234', pass: false, findings: ['f'] } },
+    lessons: ['- one', '- two'],
+    openProposals: [{ id: 'p1', kind: 'setting', target: 't', problem: 'p' }],
+    warnings: ['w'],
+  })
+  const uncaught = []
+  for (const key of Object.keys(full).filter((k) => !['ok', 'answerSha256'].includes(k))) {
+    const { [key]: value, ...without } = full
+    for (const part of [without, ...(Array.isArray(value) ? [{ ...full, [key]: value.slice(1) }] : [])]) if (!(await stops(part))) uncaught.push(key)
+  }
+  if (uncaught.length) console.info(`      a cut was missed in: ${[...new Set(uncaught)].join(', ')}`)
+  check('a cut anywhere in the answer, not only in the settings, stops the run', !uncaught.length)
+}
+
+{
+  // The runner gave ship.mjs ci Bash's default 2 minutes. The script waits up to
+  // 9, so CI read as an error and every gate was skipped.
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a'), task('b')] })
+  const says = (label) => /timeout parameter set to 600000/.test(r.prompts[label] || '') && /not in the background/.test(r.prompts[label] || '')
+  check(
+    'a runner gives a script that can wait or run long the whole 10 minutes',
+    ['control:slots-1', 'control:update', 'control:checks', 'control:verify-pr', 'control:verify-ci-1'].every(says),
+  )
+  check('and a quick script is asked for as before', ['control:start', 'control:state-1', 'control:risk'].every((l) => r.prompts[l] && !says(l)))
+  check(
+    'an agent told to run the check script is given the same time',
+    /checks\.mjs --base origin\/develop`[^.]*timeout at 600000/.test(r.prompts['integrate:wave-1']),
+  )
+}
+
+// --- Checks that can't run inside the sandbox -----------------------------------------
+{
+  // The build failed with EPERM inside the sandbox in five runs. Each sent a
+  // fixer after code that was fine and handed back "Checks still fail: build".
+  const outside = [{ name: 'lint', command: 'l' }, { name: 'build', command: 'b', outsideSandbox: true }]
+  const settings = withSettings({ checks: outside })
+  const off = /dangerouslyDisableSandbox/
+  const command = (p) => (p || '').split('\n').find((l) => l.startsWith('node scripts/loop/checks.mjs')) || ''
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const r = await runLoop(args, settings)
+  check(
+    'a check marked outsideSandbox runs in a second call, and only that call is told to turn the sandbox off',
+    command(r.prompts['control:checks']) === 'node scripts/loop/checks.mjs --base origin/develop' &&
+      command(r.prompts['control:checks-outside']) === 'node scripts/loop/checks.mjs --base origin/develop --outside-sandbox' &&
+      off.test(r.prompts['control:checks-outside']) &&
+      Object.entries(r.prompts).filter(([l, p]) => l.startsWith('control:') && off.test(p)).length === 1,
+  )
+  const owner = await runLoop({ ...args, flow: 'owner' }, { ...settings, failGate: 'gate:access' })
+  const told = (p) => /checks\.mjs --base origin\/develop --outside-sandbox`/.test(p || '') && /exactly the second command/.test(p || '') && off.test(p || '')
+  check(
+    'agents told to run the check script get the same two calls',
+    told(r.prompts['integrate:wave-1']) &&
+      ['own:a', 'fix:r1-1', 'integrate:fix-r1', 'document'].every((l) => told(owner.prompts[l])),
+  )
+  const refused = { ok: false, failures: [], couldNotRun: [{ check: 'build', output: 'EPERM: operation not permitted' }], passed: [], skipped: [] }
+  const sandboxed = await runLoop(args, { ...settings, outside: refused })
+  check(
+    'a check the sandbox refused is reported as one that could not run here, and starts no fixer',
+    !sandboxed.calls.some((c) => c.startsWith('fix:')) &&
+      sandboxed.out.checks.ok === false &&
+      /Could not run here: build/.test(handback(sandboxed)) &&
+      !/Checks still fail/.test(handback(sandboxed)) &&
+      /could not run here: build/i.test(sandboxed.prompts.document),
+  )
+  const failing = await runLoop(args, { ...settings, outside: { ok: false, failures: [{ check: 'build', output: 'src/x.ts broke' }] } })
+  check('a real failure in the second call still goes to a fixer', failing.calls.includes('fix:r1-1') && /src\/x\.ts broke/.test(failing.prompts['fix:r1-1']))
+  const none = await runLoop(args)
+  check(
+    'a project with no such check gets one call, and no agent hears of the sandbox',
+    !none.calls.some((c) => /outside/.test(c)) && !Object.values(none.prompts).some((p) => off.test(p)),
+  )
+}
+
+// --- Commit trailers -----------------------------------------------------------------
+{
+  // With no trailer set the prompts said nothing, so agents added the
+  // Co-Authored-By line their general instructions ask for.
+  const conflict = { ok: false, stage: 'conflict', reason: 'src/x.ts conflicts' }
+  const behaviour = { reviewFinds: true, failGate: 'gate:access', gates: { 'preview:a': { pass: false, findings: [finding] } }, update: (l) => (l === 'control:update' ? conflict : { ok: true }) }
+  const args = (more) => ({ goal: 'g', stages: ALL, tasks: [task('a', { designRisk: true })], ...more })
+  const asks = (r) => Object.entries(r.prompts).filter(([l, p]) => !l.startsWith('control:') && /\b[Cc]ommit (it|the docs|the worktree|everything|as)\b/.test(p.slice(p.indexOf('Take no screenshots'))))
+  const plain = [await runLoop(args(), behaviour), await runLoop(args({ flow: 'owner' }), behaviour)]
+  const labels = plain.flatMap((r) => asks(r).map(([l]) => l))
+  check(
+    'with no trailer set, every prompt that asks for a commit says it ends with none',
+    ['own:a', 'fix:review-a', 'fix:preview-a', 'fix:update', 'integrate:wave-1', 'integrate:fix-r1', 'document'].every((l) => labels.includes(l)) &&
+      plain.flatMap(asks).every(([, p]) => /no Co-Authored-By or other trailer line/.test(p)),
+  )
+  const set = await runLoop(args({ flow: 'owner' }), { ...behaviour, ...withSettings({ commitTrailer: 'Signed-off-by: Sam' }) })
+  check(
+    'with a trailer set, they give that line and nothing about leaving one out',
+    asks(set).every(([, p]) => /ending with the line "Signed-off-by: Sam"/.test(p) && !/no Co-Authored-By/.test(p)),
+  )
+}
+
+// --- The final checks are never skipped quietly ----------------------------------------
+{
+  // The researcher's file was committed by nobody, the base branch then refused
+  // the dirty worktree, and 121 changed files reached the owner with no gate run.
+  const research = [{ kind: 'convention', question: 'q' }]
+  const update = (l, state) =>
+    state.calls.includes('control:commit-records') ? { ok: true, updated: false } : { ok: false, stage: 'dirty', reason: 'The worktree has uncommitted changes' }
+  const r = await runLoop({ goal: 'g', stages: ['research', ...VERIFY], tasks: [task('a', { research })] }, { update })
+  check(
+    'research is committed after its phase, so taking in the base branch never meets a dirty worktree',
+    /run\.mjs commit --slug change$/.test(r.prompts['control:commit-records'] || '') &&
+      r.calls.indexOf('control:commit-records') < r.calls.indexOf('build:a') &&
+      r.calls.some((c) => c.startsWith('gate:')),
+  )
+  const none = await runLoop({ goal: 'g', stages: ['research', 'build'], tasks: [task('a')] })
+  check('and nothing is committed when no task had a question', !none.calls.includes('control:commit-records'))
+  // In the owner flow no integrator commits everything, so the spec's own files did the same.
+  const spec = () => ({ specPath: 's', decisions: [], tasks: [task('a', { readiness: 'x'.repeat(50) })] })
+  const owner = await runLoop({ goal: 'g', flow: 'owner', stages: ['spec', ...VERIFY] }, { spec, update })
+  check(
+    'the spec and its task graph are committed before the owners start, with research or without',
+    owner.calls.includes('control:commit-records') &&
+      owner.calls.indexOf('control:commit-records') < owner.calls.indexOf('own:a') &&
+      owner.calls.some((c) => c.startsWith('gate:')),
+  )
+}
+{
+  // run.mjs refused a state payload the runner had changed. The loop logged a
+  // line and went on, so the next run would have built finished work again.
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const risk = { risk: ['money: src/billing/x.ts'] }
+  const once = await runLoop(args, { ...risk, stateRefused: (l, n) => l === 'control:state-1' && n === 1 })
+  check(
+    'a payload changed on the way is written again',
+    once.calls.filter((c) => c === 'control:state-1').length === 2 && Boolean(handback(once)) && !/was not saved/.test(handback(once)),
+  )
+  const never = await runLoop(args, { ...risk, stateRefused: (l) => l === 'control:state-1' })
+  check(
+    'and when it still fails, the hand-back and the report say the state was not saved',
+    /The run state was not saved \(state-1\)/.test(handback(never)) && /The run state was not saved \(state-1\)/.test(never.prompts.document),
+  )
+}
+
+// --- Follow-ups in the owner flow -----------------------------------------------------
+const owned = (id, more) => ({ tasks: [built(id, more)], checks: 'ok' })
+const asksFor = (file, change) => ({ followUps: [{ file, change }] })
+const ownerArgs = (more) => ({ goal: 'g', flow: 'owner', stages: ALL, tasks: [task('a', { ui: false })], ...more })
+{
+  // Seven planned tasks were done, and five follow-ups nobody reached kept the
+  // checks, every gate and the approver from running.
+  const chain = { a: 'lib/one.ts', 'follow-1': 'lib/two.ts', 'follow-2': 'lib/three.ts' }
+  const r = await runLoop(ownerArgs(), { owner: (id) => owned(id, chain[id] ? asksFor(chain[id], `change ${chain[id]}`) : {}) })
+  check(
+    'follow-ups get a third pass, and one still left then stops no gate',
+    r.calls.includes('own:follow-2-pass3') &&
+      !r.calls.some((c) => c.startsWith('own:follow-3')) &&
+      ['control:checks', 'gate:tests', 'gate:access'].every((c) => r.calls.includes(c)),
+  )
+  check(
+    'the follow-up left over is an open item in the hand-back, and nothing merges over it',
+    /## Follow-ups not built\n- follow-3 \(not reached\).*change lib\/three\.ts/.test(handback(r).replaceAll('\\n', '\n')) &&
+      !r.calls.includes('approve'),
+  )
+}
+{
+  const partial = (id) => owned(id, id === 'a' ? { status: 'partial', notes: 'half', woundDown: true } : {})
+  const r = await runLoop(ownerArgs({ tasks: [task('a', { ui: false }), task('b', { ui: false })] }), { owner: partial })
+  const text = handback(r)
+  check(
+    'a planned task left over gets no third pass and still stops the gates',
+    !r.calls.some((c) => /pass3/.test(c)) && !r.calls.some((c) => c.startsWith('gate:')),
+  )
+  check(
+    "and the hand-back's first line says no gate ran and why",
+    /"text":"No review gate ran on this change: planned work is left to build \(a\)/.test(text),
+  )
+}
+{
+  // A follow-up owned the file it named and never its test, so owners left the
+  // test out, and one fixer could do nothing about a failing one.
+  const files = ['src/a.server.ts', 'src/a.test.ts', 'src/ab.test.ts', 'src/b.ts']
+  const behaviour = { owner: (id) => owned(id, id === 'x' ? asksFor('src/a.server.ts', 'return the count') : {}) }
+  const r = await runLoop(ownerArgs({ tasks: [task('a', { ui: false, files }), task('x', { ui: false, dependsOn: ['a'] })] }), behaviour)
+  const p = r.prompts['own:follow-1-pass2'] || ''
+  check(
+    'a follow-up also owns the test beside its file',
+    /only these: src\/a\.server\.ts, src\/a\.test\.ts\n/.test(p) && /You also own the tests beside them/.test(p),
+  )
+  const both = ['src/a.server.ts', 'src/b.ts'].map((file) => ({ file, change: 'rename' }))
+  const waves = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { areas: ['ui', 'auth'], files: [...files, 'src/b.test.ts'] })] },
+    { build: { a: () => built('a', { followUps: both }) } },
+  )
+  check(
+    'and stays a small change on the cheaper model when only tests were added to it',
+    /src\/a\.test\.ts, src\/b\.test\.ts\n/.test(waves.prompts['build:follow-1'] || '') && waves.models['build:follow-1'] === 'sonnet',
+  )
+}
+{
+  // Three of five follow-ups that stopped the gates were on the branch already,
+  // and one asked for work in a later part, which its owner could only refuse.
+  const answers = {
+    a: { followUps: [{ file: 'lib/x.ts', change: 'add the test' }, { file: 'app/y.ts', change: 'Part 3: page the list' }] },
+    'follow-1': { status: 'already-done', notes: 'commit 71b387e has it' },
+    'follow-2': { status: 'later', notes: 'part 3 pages the list' },
+  }
+  const r = await runLoop(ownerArgs(), { owner: (id) => owned(id, answers[id]), risk: ['money: x'] })
+  const saved = r.prompts['control:state-owners-2'] || ''
+  check(
+    "a follow-up's owner is told it may find the change made already, or meant for a later part",
+    /status "already-done"/.test(r.prompts['own:follow-1-pass2'] || '') && !/already-done/.test(r.prompts['own:a']),
+  )
+  check(
+    'both answers close the follow-up, with no review and nothing left to build',
+    r.out.notDone.length === 0 &&
+      /"follow-1":\{"status":"done"\}/.test(saved) &&
+      /"follow-2":\{"status":"done"\}/.test(saved) &&
+      /"pendingTasks":\[\]/.test(saved) &&
+      !r.calls.some((c) => c.startsWith('review:follow')),
+  )
+  check(
+    'one for a later part is a note in the hand-back and the report, and no gate looks for it',
+    /## For a later part/.test(handback(r)) &&
+      /part 3 pages the list/.test(handback(r)) &&
+      /part 3 pages the list/.test(r.prompts.document) &&
+      !/Part 3: page the list/.test(r.prompts['gate:tests']) &&
+      /add the test/.test(r.prompts['gate:tests']),
+  )
+  const planned = await runLoop(ownerArgs(), { owner: (id) => owned(id, { status: 'later', notes: 'not now' }) })
+  check('a planned task has no such way out', planned.out.notDone.some((n) => /^a \(blocked: not now/.test(n)))
+}
+{
+  const first = (r) => (handback(r).match(/"text":"(.*?)\\n/) || [])[1] || ''
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const stopped = await runLoop(args, { update: () => ({ ok: false, stage: 'dirty', reason: 'notes.txt is not committed' }) })
+  check("when verify stops before the gates, the hand-back's first line gives the reason", /^No review gate ran on this change: .*notes\.txt is not committed/.test(first(stopped)))
+  const none = await runLoop({ ...args, stages: ['build', 'verify', 'approve'], gates: ['nothing'] })
+  check('a run in which no gate applied is handed back, never merged', /^No review gate ran on this change/.test(first(none)) && !none.calls.includes('approve'))
+  const ran = await runLoop(args, { risk: ['money: x'] })
+  check('and with the gates run it starts as before', /^# Handed back to Sam/.test(first(ran)))
+}
+
+// --- A hand-back built from the latest results ----------------------------------------
+const passedRun = (more) => ({ command: 'npm run e2e', passed: true, result: '276 passed, 0 failed', ...more })
+/** What the document step answers when it settles the open item whose line matches. */
+const settles = (pattern, how) => (prompt) => ({ settled: [{ id: (prompt.split('\n').find((l) => /^- O\d+ /.test(l) && pattern.test(l)) || '').split(' ')[1], how }] })
+const section = (text, title) => ((text.replaceAll('\\n', '\n').split(`## ${title}`)[1] || '').split('\n## ')[0])
+{
+  // A gate whose finding was "run the suite" stayed failed after a fixer ran it
+  // and it passed, because no commit had touched the file it cited.
+  const cites = major('nobody ran it', 'e2e/x.spec.ts')
+  const base = { gates: { 'gate:tests': { pass: false, findings: [cites] } }, touched: [], risk: ['money: x'] }
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const proved = await runLoop(args, { ...base, fix: (l) => built(l, { notes: 'I ran the suite.', ran: [passedRun({ proves: ['F1'] })] }) })
+  check(
+    'a finding whose fix is to run something is rechecked on the proof that it ran and passed, and can be cleared',
+    /276 passed, 0 failed/.test(proved.prompts['recheck:tests'] || '') && proved.out.gates.find((g) => g.gate === 'tests').pass === true,
+  )
+  const failedRun = await runLoop(args, { ...base, fix: (l) => built(l, { ran: [passedRun({ proves: ['F1'], passed: false, result: '3 failed' })] }) })
+  const unnamed = await runLoop(args, { ...base, fix: (l) => built(l, { ran: [passedRun({ proves: ['F9'] })] }) })
+  check(
+    'a run that failed, or that proves another finding, clears nothing',
+    [failedRun, unnamed].every((r) => !r.calls.includes('recheck:tests') && r.out.gates.find((g) => g.gate === 'tests').pass === false),
+  )
+  // The report told the owner the suite had never been seen to pass.
+  check(
+    'the document step and the hand-back are given what the fixers did and what they ran',
+    /I ran the suite\./.test(proved.prompts.document) &&
+      /npm run e2e: passed \(276 passed, 0 failed\)/.test(proved.prompts.document) &&
+      /I ran the suite\./.test(section(handback(proved), 'What the fixers did')) &&
+      /npm run e2e: passed \(276 passed, 0 failed\)/.test(section(handback(proved), 'What was tested')),
+  )
+}
+{
+  const docs = { ...minor('the README names the old route', 'README.md'), severity: 'minor' }
+  const words = { 'gate:words': { pass: true, findings: [docs] } }
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const r = await runLoop(args, { gates: words, risk: ['money: x'], document: settles(/old route/, 'README.md names the new route now') })
+  check(
+    'a finding the document step fixed is listed as settled, not as open',
+    !/old route/.test(section(handback(r), 'Minor findings still open')) && /old route.*names the new route now/.test(section(handback(r), 'Settled since')),
+  )
+  const failing = await runLoop(args, {
+    gates: { 'gate:words': { pass: false, findings: [major('names the old route', 'README.md')] } },
+    touched: [],
+    fix: (l) => built(l, { followUps: [{ file: 'lib/z.ts', change: 'tidy the helper' }] }),
+    document: settles(/old route/, 'README.md names the new route now'),
+  })
+  check(
+    'a gate whose findings the document step settled says so, stays failed, and hands back',
+    /Gate words failed\. The document step has settled what it found/.test(handback(failing)) &&
+      !/## Open findings/.test(handback(failing)) &&
+      /tidy the helper/.test(section(handback(failing), 'Left by reviews and fixers')) &&
+      /tidy the helper/.test(failing.prompts['control:state-document'] || '') &&
+      !/old route/.test((failing.prompts['control:state-document'] || '').split('The JSON:')[1]) &&
+      !failing.calls.includes('approve'),
+  )
+  const invented = await runLoop(args, { gates: words, risk: ['money: x'], document: () => ({ settled: [{ id: 'O99', how: 'x' }, { id: 'O1', how: '' }] }) })
+  check('an id that was never given, or no word on how, settles nothing', /old route/.test(section(handback(invented), 'Minor findings still open')))
+}
+{
+  const ask = { followUps: [{ file: 'docs/pages.md', change: "Add this to part 3's work so it is not lost", decision: true }] }
+  const r = await runLoop(
+    { goal: 'g', stages: ALL, tasks: [task('a')] },
+    { build: { a: () => built('a', ask) }, document: settles(/part 3's work/, 'docs/pages.md has the section') },
+  )
+  const text = handback(r).replaceAll('\\n', '\n')
+  check(
+    'a decision whose change the document step made is no longer open, and the owner is told who settled it',
+    !/Decision open/.test(text) && /The document step settled this, for Sam to confirm: docs\/pages\.md/.test(text) && !r.calls.includes('approve'),
+  )
+}
+{
+  // The build had passed when the document step ran it. The hand-back still said it failed.
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const document = settles(/typecheck/, 'it passes: npm run typecheck exited 0')
+  const passes = await runLoop(args, { document, risk: ['money: x'], checksFail: (l) => l !== 'control:checks-document' })
+  const saved = passes.prompts['control:state-document'] || ''
+  check(
+    'a check the document step saw pass is run again by script, and the hand-back and the state follow that run',
+    passes.calls.includes('control:checks-document') &&
+      !/Checks still fail/.test(handback(passes)) &&
+      /Checks: pass/.test(handback(passes)) &&
+      /"followUps":\[/.test(saved) &&
+      !/typecheck fails/.test(saved),
+  )
+  const still = await runLoop(args, { document, checksFail: 'always' })
+  check(
+    'when it fails again there, it stays open whatever the document step said',
+    /Checks still fail: typecheck/.test(handback(still)) && !/typecheck/.test(section(handback(still), 'Settled since')),
+  )
+}
+{
+  const stopped = { update: () => ({ ok: false, stage: 'dirty', reason: 'dirty' }) }
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { ...stopped, document: () => ({ ran: [passedRun({ command: 'npm run lint', result: 'exit 0' })] }) })
+  check(
+    'checks the document step ran are in the hand-back when verify stopped before its own',
+    /npm run lint: passed \(exit 0\)/.test(section(handback(r), 'What was tested')) && !/Nothing ran/.test(handback(r)),
+  )
+}
+{
+  // A reviewer's follow-ups and what a fixer could not fix were at most logged,
+  // so a question for the lead was in neither the state nor the report.
+  const r = await runLoop(ownerArgs({ tasks: [task('a', { designRisk: true })] }), {
+    risk: ['money: x'],
+    review: () => ({ gate: 'review', pass: false, summary: 's', findings: [finding], followUps: ['the list has no empty state'] }),
+    gates: { 'preview:a': { pass: true, findings: [], followUps: ['leaving with unsaved words gives no warning'] } },
+    fixer: (l) => (l === 'fix:review-a' ? { fixed: [], notFixed: ['the limit is a decision for the lead'], changedFiles: [] } : undefined),
+  })
+  const three = [/no empty state/, /unsaved words/, /a decision for the lead/]
+  check(
+    'follow-ups from reviews and previews, and what a fixer left, reach the result, the report and the hand-back',
+    three.every((t) => t.test(JSON.stringify(r.out.left)) && t.test(r.prompts.document) && t.test(section(handback(r), 'Left by reviews and fixers'))),
+  )
+}
+{
+  // Minor findings from previews went to the owner unfixed, a 16px tap target among them.
+  const small = minor('a 16px tap target', 'src/a/button.tsx:4')
+  const preview = { 'preview:a': { pass: true, findings: [small] } }
+  const args = () => ownerArgs({ tasks: [task('a', { designRisk: true })] })
+  const failing = { ...preview, 'gate:access': { pass: false, findings: [major('open to everyone')] } }
+  const r = await runLoop(args(), { gates: failing, touched: ['src/x.ts', 'src/a/button.tsx'], risk: ['money: x'] })
+  check(
+    "a preview's minor finding joins the one fix round, and is closed when a commit touched its file",
+    r.calls.filter((c) => /^fix:r\d+-\d+$/.test(c)).length === 1 &&
+      /16px tap target/.test(r.prompts['fix:r1-1']) &&
+      !/tap target/.test(r.prompts['recheck:access']) &&
+      !r.out.minor.some((m) => /tap target/.test(m)),
+  )
+  const untouched = await runLoop(args(), { gates: failing, risk: ['money: x'] })
+  check('and stays open when none did', /tap target/.test(section(handback(untouched), 'Minor findings still open')))
+  const alone = await runLoop(args(), { gates: preview, risk: ['money: x'] })
+  check(
+    'it never starts a round of its own',
+    !alone.calls.some((c) => c.startsWith('fix:')) && /tap target/.test(section(handback(alone), 'Minor findings still open')),
+  )
+  const again = await runLoop(args(), {
+    ...withSettings({ maxFixRounds: 2 }),
+    gates: { ...preview, 'gate:access': { pass: false, findings: [major('open to everyone')] } },
+    touched: ['src/a/button.tsx'],
+  })
+  check('nor a second one', !again.calls.includes('fix:plan-r2'))
 }
 
 // --- Quoting -------------------------------------------------------------------------

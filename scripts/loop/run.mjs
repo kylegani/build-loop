@@ -19,8 +19,13 @@
 //             this slug finished, the newest lessons not marked done, and
 //             estimate the cost. Returns the open retro proposals, and a
 //             warning for each problem a proposal names that came back in
-//             another run. Refuses a copy of the loop whose files differ
+//             another run, and a sha256 of all of this (answerSha256), which
+//             the workflow checks. Refuses a copy of the loop whose files differ
 //             from what install.mjs recorded, or are missing
+//             On macOS it also starts awake, below, unless keepAwake is false
+//   awake     --slug s                     keep the Mac from sleeping while the run is
+//                                          registered and heard from; started by start,
+//                                          and ends by itself soon after finish
 //   heartbeat --slug s                     say the run is still working (the guard does
 //                                          too, on its agents' commands)
 //   slots     --slug s --want n            how many agents this run may use now, of the
@@ -47,16 +52,23 @@
 //                                          refuses any that isn't typed
 //   proposals --close p1,p2 --by <ref>     close proposals a check now covers, and mark
 //             [--commit]                   the lessons they name done
+//   commit    --slug s                     commit the run's own folders and only those: its
+//                                          spec and task graph (runs/<slug>) and its
+//                                          research (research/<slug>)
 //   usage     [--slug s]                   what the run has read so far
 //   stop      --slug s | --all             ask one run's agents to wind down, or every
 //             [--reason "..."]             run's; without either, the only run there is
 //   finish    --slug s --run r [--flow f] [--dir d]
-//                                          kill what the run's agents left running,
+//                                          stop what the run's agents left running in its
+//                                          worktree (leftRunning names what may be theirs
+//                                          but whose folder can't be read),
 //                                          release locks, write the cost report
-import { execFileSync, execSync, spawnSync } from 'node:child_process'
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { claimLock, releaseLock } from './lib/heavy-lock.mjs'
 import {
   COSTS_FILE,
   HEAVY_LOCK,
@@ -89,6 +101,7 @@ import {
   currentPlan,
   endRun,
   isStopped,
+  plainSlug,
   readRun,
   registerRun,
   stopRun,
@@ -179,18 +192,19 @@ const git = (args, cwd = ROOT) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 /**
- * Commits one file of the run folder alone, whatever else is changed or
+ * Commits one file of the run's, or a list of its folders, alone, whatever else is changed or
  * staged. Returns { committed } or { reason } when git refused.
  */
 function commitRunFile(path, slug, name, plain = `Save the ${slug} run's ${name}`) {
+  const paths = [path].flat()
   const { commitStyle, commitTrailer } = loopConfig()
   const subject = commitStyle === 'conventional' ? `chore(loop): ${plain[0].toLowerCase()}${plain.slice(1)}` : plain
   const message = `${subject}${commitTrailer ? `\n\n${commitTrailer}` : ''}`
   const step = (args) => spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' })
-  const added = step(['add', '--', path])
+  const added = step(['add', '--', ...paths])
   if (added.status !== 0) return { reason: `git add failed: ${added.stderr.slice(0, 300)}` }
-  if (!step(['diff', '--cached', '--name-only', '--', path]).stdout.trim()) return { committed: false }
-  const done = step(['commit', '-q', '-m', message, '--', path])
+  if (!step(['diff', '--cached', '--name-only', '--', ...paths]).stdout.trim()) return { committed: false }
+  const done = step(['commit', '-q', '-m', message, '--', ...paths])
   if (done.status !== 0) return { reason: `git commit failed: ${`${done.stdout}${done.stderr}`.slice(0, 300)}` }
   return { committed: true }
 }
@@ -396,6 +410,8 @@ if (command === 'start') {
     config,
   )
   if (registered.reason) out({ ok: false, reason: registered.reason })
+  if (config.keepAwake !== false && process.platform === 'darwin')
+    spawn(process.execPath, [fileURLToPath(import.meta.url), 'awake', '--slug', slug], { cwd: LOOP_DIR, detached: true, stdio: 'ignore' }).unref()
   const state = readJson(statePath(slug), { tasks: {} })
   const done = Object.entries(state.tasks)
     .filter(([, t]) => t.status === 'done')
@@ -410,7 +426,7 @@ if (command === 'start') {
     settings.screens = screensWithPort(settings.screens, port)
     settings.checks = (settings.checks ?? []).map((c) => ({ ...c, command: withPort(c.command, port) }))
   }
-  out({
+  const answer = {
     ok: true,
     port,
     config: settings,
@@ -434,7 +450,30 @@ if (command === 'start') {
     openProposals: openProposals(proposals),
     warnings: [...warnings, ...repeatWarnings(proposals)],
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
-  })
+  }
+  // An agent relays this output, so the workflow checks all of it against this.
+  // On one line: Bash cuts output at 30,000 characters.
+  console.info(JSON.stringify({ ...answer, answerSha256: sha256(JSON.stringify(answer)) }))
+  process.exit(0)
+}
+
+if (command === 'awake') {
+  // A process of its own that watches the run's record, because finish can't
+  // stop one started by an earlier command: the sandbox lets a command signal
+  // only what it started itself. caffeinate is tied to this process (-w), so
+  // it can't outlive it either.
+  const slug = opt('slug')
+  const lock = join(LOOP_DIR, `awake-${slug}.lock`)
+  if (claimLock(lock, { what: `keeping the Mac awake for ${slug}`, pid: process.pid, since: new Date().toISOString() })) process.exit(0)
+  process.on('exit', () => releaseLock(lock))
+  spawn('caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => process.exit(0))
+  for (;;) {
+    const run = readRun(slug)
+    // A heartbeat that can't be read gives NaN, which is never recent.
+    const heard = run && Date.now() - Date.parse(run.heartbeat) < 2 * 60 * 60_000
+    if (!heard || (run.pid && !alive(run.pid))) process.exit(0)
+    await new Promise((done) => setTimeout(done, 3000))
+  }
 }
 
 if (command === 'heartbeat') {
@@ -545,6 +584,19 @@ if (command === 'proposals') {
   out({ ok: true, closed: ids, lessonsMarked: marked })
 }
 
+if (command === 'commit') {
+  // Nobody else commits these in the owner flow, and ship.mjs update refuses a
+  // worktree that isn't clean, so one research file once kept every gate from
+  // running.
+  const slug = opt('slug')
+  if (!slug || !/^\w[\w.-]*$/.test(slug))
+    out({ ok: false, reason: 'Pass --slug with letters, digits, dots, dashes or underscores only.' })
+  const paths = [join(RUNS_DIR, slug), join(LOOP_DOCS, 'research', slug)].filter((path) => existsSync(path))
+  const commit = paths.length ? commitRunFile(paths, slug, 'spec and research') : { committed: false }
+  if (commit.reason) out({ ok: false, reason: `The run's files were not committed: ${commit.reason}` })
+  out({ ok: true, paths: paths.map((path) => relative(ROOT, path)), committed: commit.committed })
+}
+
 if (command === 'save') {
   // The workflow writes {"text": "..."} to a file in .loop/ and passes
   // --json-file: the session refuses heredocs, and refuses a subagent writing a
@@ -591,8 +643,9 @@ if (command === 'finish') {
   const run = opt('run')
   const config = loopConfig()
   // Processes the run's agents left behind: heavy commands whose nearest
-  // Claude ancestor is this session's. A server the person started in their
-  // own terminal, or another session's, is never touched.
+  // Claude ancestor is this session's and that work inside this run's
+  // worktree. A server the person started in their own terminal, another
+  // session's, or the lead's own test run elsewhere is never touched.
   // A sandbox may refuse ps; the run still gives its place back below.
   let listing = ''
   try {
@@ -618,14 +671,36 @@ if (command === 'finish') {
   const ancestors = new Set()
   for (let r = byPid.get(process.pid), hops = 0; r && hops < 30; r = byPid.get(r.ppid), hops++)
     ancestors.add(r.pid)
+  const polling = (cmd) => /\b(until|while)\b.*\bdo\b.*\bsleep\b/.test(cmd)
+  const found = rows.filter((row) => !ancestors.has(row.pid) && (isHeavy(row.cmd, config) || polling(row.cmd)) && fromClaude(row))
+  const real = (path) => {
+    try {
+      return isAbsolute(path) ? realpathSync.native(path) : null
+    } catch {
+      return null
+    }
+  }
+  // The folder each of these works in, by pid, as lsof -F prints it: a line
+  // p<pid>, then n<path>.
+  const folders = new Map()
+  if (found.length) {
+    const listed = spawnSync('lsof', ['-a', '-d', 'cwd', '-Fn', '-p', found.map((row) => row.pid).join(',')], { encoding: 'utf8', timeout: 20_000 })
+    let pid = null
+    for (const line of (listed.stdout ?? '').split('\n'))
+      if (line[0] === 'p') pid = Number(line.slice(1))
+      else if (line[0] === 'n') folders.set(pid, real(line.slice(1)))
+  }
+  const worktree = plainSlug(slug) ? real(join(WORKTREES_DIR, `loop-${slug}`)) : null
   const killed = []
-  for (const row of rows) {
-    if (ancestors.has(row.pid)) continue
-    const polling = /\b(until|while)\b.*\bdo\b.*\bsleep\b/.test(row.cmd)
-    if ((isHeavy(row.cmd, config) || polling) && fromClaude(row)) {
+  const leftRunning = []
+  for (const row of found) {
+    const name = `${row.pid} ${row.cmd.slice(0, 80)}`
+    const folder = folders.get(row.pid)
+    if (!folder) leftRunning.push(`${name} (left running: its folder could not be read)`)
+    else if (worktree && (folder === worktree || folder.startsWith(worktree + sep))) {
       try {
         process.kill(row.pid, 'SIGTERM')
-        killed.push(`${row.pid} ${row.cmd.slice(0, 80)}`)
+        killed.push(name)
       } catch {
         // already gone
       }
@@ -666,7 +741,7 @@ if (command === 'finish') {
       const commit = existsSync(path) ? commitRunFile(path, slug, 'cost report') : {}
       if (commit.reason) cost = { ...cost, uncommitted: commit.reason }
     }
-  out({ ok: true, killed, cost })
+  out({ ok: true, killed, leftRunning, cost })
 }
 
 console.error(`Unknown command "${command}". See the comment at the top of scripts/loop/run.mjs.`)
