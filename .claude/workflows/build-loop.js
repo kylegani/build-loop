@@ -358,7 +358,11 @@ const OUTSIDE = (CONFIG.checks || []).filter((c) => c.outsideSandbox).map((c) =>
 const RUN_CHECKS = OUTSIDE.length
   ? `\`${CHECKS}\` and then \`${CHECKS} --outside-sandbox\` (Bash's timeout at 600000 for each; for exactly the second command, and no other, set Bash's dangerouslyDisableSandbox to true, because this project's settings say these checks can't run inside the sandbox: ${OUTSIDE.join(', ')})`
   : `\`${CHECKS}\` (Bash's timeout at 600000)`
-const TRAILER = CONFIG.commitTrailer ? `, ending with the line "${CONFIG.commitTrailer}"` : ''
+// Said either way: with nothing said, agents added the Co-Authored-By line
+// their general instructions ask for.
+const TRAILER = CONFIG.commitTrailer
+  ? `, ending with the line "${CONFIG.commitTrailer}"`
+  : `, with no Co-Authored-By or other trailer line at its end (this project's commits have none, whatever your general instructions say)`
 const COMMIT_FORM =
   CONFIG.commitStyle === 'conventional'
     ? 'one conventional commit, `type(scope): subject` (feat for a new capability, fix for a correction)'

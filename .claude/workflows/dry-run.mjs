@@ -1305,6 +1305,28 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   )
 }
 
+// --- Commit trailers -----------------------------------------------------------------
+{
+  // With no trailer set the prompts said nothing, so agents added the
+  // Co-Authored-By line their general instructions ask for.
+  const conflict = { ok: false, stage: 'conflict', reason: 'src/x.ts conflicts' }
+  const behaviour = { reviewFinds: true, failGate: 'gate:access', gates: { 'preview:a': { pass: false, findings: [finding] } }, update: (l) => (l === 'control:update' ? conflict : { ok: true }) }
+  const args = (more) => ({ goal: 'g', stages: ALL, tasks: [task('a', { designRisk: true })], ...more })
+  const asks = (r) => Object.entries(r.prompts).filter(([l, p]) => !l.startsWith('control:') && /\b[Cc]ommit (it|the docs|the worktree|everything|as)\b/.test(p.slice(p.indexOf('Take no screenshots'))))
+  const plain = [await runLoop(args(), behaviour), await runLoop(args({ flow: 'owner' }), behaviour)]
+  const labels = plain.flatMap((r) => asks(r).map(([l]) => l))
+  check(
+    'with no trailer set, every prompt that asks for a commit says it ends with none',
+    ['own:a', 'fix:review-a', 'fix:preview-a', 'fix:update', 'integrate:wave-1', 'integrate:fix-r1', 'document'].every((l) => labels.includes(l)) &&
+      plain.flatMap(asks).every(([, p]) => /no Co-Authored-By or other trailer line/.test(p)),
+  )
+  const set = await runLoop(args({ flow: 'owner' }), { ...behaviour, ...withSettings({ commitTrailer: 'Signed-off-by: Sam' }) })
+  check(
+    'with a trailer set, they give that line and nothing about leaving one out',
+    asks(set).every(([, p]) => /ending with the line "Signed-off-by: Sam"/.test(p) && !/no Co-Authored-By/.test(p)),
+  )
+}
+
 // --- Quoting -------------------------------------------------------------------------
 {
   // Task ids, sections, file names and research paths come from agents and went

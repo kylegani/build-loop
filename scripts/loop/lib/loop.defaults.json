@@ -12,7 +12,7 @@
   "commitStyle": "conventional",
   "commitStyleWhy": "type(scope): subject. Many release tools read it. Set to \"plain\" if the repo doesn't use it.",
   "commitTrailer": "",
-  "commitTrailerWhy": "A line every loop commit ends with, such as a Co-Authored-By line. Empty adds none.",
+  "commitTrailerWhy": "A line every loop commit ends with, such as a Co-Authored-By line. Empty means none, and every prompt that asks for a commit says so.",
 
   "model": null,
   "modelWhy": "No override: each role uses its model below. args.model forces one model for every agent.",
