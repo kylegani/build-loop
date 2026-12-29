@@ -109,6 +109,7 @@ The defaults are in `scripts/loop/lib/loop.defaults.json`, each with the reason 
 | `maxParallel`, `budgetTokens`, `softCaps` | How many agents a run starts with, the token budget per run, and the tool calls each role (or one label, such as `gate:ui`) makes before it reports |
 | `screens`, `design` | How screenshots are taken (below), and where design references come from |
 | `commitTrailer` | A line every commit ends with. Empty means none, and agents are told so |
+| `outsideSandboxCommands` | Other commands that can't work inside the sandbox (below) |
 | `keepAwake` | On macOS, keep the Mac from sleeping while a run works (on by default) |
 
 ### A check that can't run in the sandbox
@@ -123,6 +124,12 @@ Some checks fail inside Claude Code's sandbox whatever the code is like, such as
 ```
 
 `checks.mjs` leaves these out of its usual call and runs them alone when called with `--outside-sandbox`. Agents are told to turn the sandbox off for that one command and no other. If the sandbox still refuses the check, the loop reports that it could not run here. It doesn't count as a failure of the code, and no fixer starts for it. Your permission settings still apply, so allow the command if you don't want to be asked.
+
+Other commands with the same problem, such as an end-to-end runner or the loop's screenshot script, go in `outsideSandboxCommands`, by how they start:
+
+```json
+"outsideSandboxCommands": ["npm run test:e2e", "node scripts/loop/shoot.mjs"]
+```
 
 ### Screenshots of signed-in screens
 

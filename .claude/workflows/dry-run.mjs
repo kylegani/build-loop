@@ -1306,6 +1306,19 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
     told(r.prompts['integrate:wave-1']) &&
       ['own:a', 'fix:r1-1', 'integrate:fix-r1', 'document'].every((l) => told(owner.prompts[l])),
   )
+  // An owner told "exactly the second command, and no other" never ran the
+  // browser tests, which can't start inside the sandbox either, and the lead's
+  // context may not relax a rule (Minerva, hello, 29 Dec 2026).
+  const list = ['npm run e2e', 'node scripts/loop/shoot.mjs']
+  const says = (p) => list.every((c) => (p || '').includes(`\`${c}\``)) && /can't work inside the sandbox/.test(p || '')
+  const named = await runLoop({ ...args, flow: 'owner' }, { start: { ...START, config: { ...SETTINGS, checks: outside, outsideSandboxCommands: list } }, failGate: 'gate:access' })
+  check(
+    'commands the settings say need the sandbox off are named to every working agent, and to no runner',
+    ['own:a', 'fix:r1-1', 'gate:tests', 'document'].every((l) => says(named.prompts[l])) &&
+      !Object.entries(named.prompts).some(([l, p]) => l.startsWith('control:') && says(p)) &&
+      !/and no other/.test(named.prompts['own:a']) &&
+      !Object.values(owner.prompts).some((p) => /can't work inside the sandbox/.test(p)),
+  )
   const refused = { ok: false, failures: [], couldNotRun: [{ check: 'build', output: 'EPERM: operation not permitted' }], passed: [], skipped: [] }
   const sandboxed = await runLoop(args, { ...settings, outside: refused })
   check(
