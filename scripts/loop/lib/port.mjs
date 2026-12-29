@@ -111,6 +111,7 @@ export function screensWithPort(screens, port) {
     ...screens,
     baseUrl: withPort(screens.baseUrl, port),
     start: withPort(screens.start, port),
+    signIn: withPort(screens.signIn, port),
     command: withPort(screens.command, port),
   }
 }
