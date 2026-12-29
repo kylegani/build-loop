@@ -31,3 +31,42 @@ describe('checks.mjs', () => {
     assert.equal(ranIn(result), `cwd=${worktree} env=5555 arg=5555`)
   })
 })
+
+describe('checks marked outsideSandbox', () => {
+  const says = (text, code) => `node -e "console.log('${text}'); process.exit(${code})"`
+  const checksRepo = (build) => makeRepo({ config: { checks: [{ name: 'lint', command: says('fine', 0) }, build] } })
+  const run = (build, ...flags) => {
+    const r = checksRepo(build)
+    after(() => r.remove())
+    const result = r.run('checks.mjs', ['--base', 'main', ...flags])
+    assert.ok(result.json, result.stdout + result.stderr)
+    return result.json
+  }
+
+  it('are left to a second call, which runs them alone', () => {
+    const build = { name: 'build', command: says('built', 0), outsideSandbox: true }
+    const first = run(build)
+    assert.deepEqual([first.ok, first.passed, first.leftForOutside], [true, ['lint'], ['build']])
+    const second = run(build, '--outside-sandbox')
+    assert.deepEqual([second.ok, second.passed, second.leftForOutside], [true, ['build'], undefined])
+  })
+
+  it('run when --only names them, so an answer never says ok about a check nobody ran', () => {
+    const json = run({ name: 'build', command: says('broken', 1), outsideSandbox: true }, '--only', 'build')
+    assert.deepEqual(json.failures.map((f) => f.check), ['build'])
+  })
+
+  it('say they could not run here when the sandbox refused them, and that is not a failure of the code', () => {
+    const json = run({ name: 'build', command: says('Error: EPERM: operation not permitted, unlink x', 1), outsideSandbox: true }, '--outside-sandbox')
+    assert.equal(json.ok, false)
+    assert.deepEqual(json.failures, [])
+    assert.deepEqual(json.couldNotRun.map((c) => c.check), ['build'])
+    assert.match(json.couldNotRun[0].output, /EPERM/)
+  })
+
+  it('leave a project with none of them as it was', () => {
+    const json = run({ name: 'build', command: says('EPERM', 1) })
+    assert.deepEqual(json.failures.map((f) => f.check), ['build'])
+    assert.equal('couldNotRun' in json || 'leftForOutside' in json, false)
+  })
+})

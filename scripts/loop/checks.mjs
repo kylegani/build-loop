@@ -4,9 +4,9 @@
 // line, and prints one JSON result. A failure goes straight to a fixer with
 // its error text; gate agents only judge what a script can't.
 //
-//   node scripts/loop/checks.mjs --base origin/main [--only typecheck,lint]
+//   node scripts/loop/checks.mjs --base origin/main [--only typecheck,lint] [--outside-sandbox]
 //
-// Each check is { name, command, when?, files?, rerunFailed? }:
+// Each check is { name, command, when?, files?, rerunFailed?, outsideSandbox? }:
 //   when         a pattern; the check runs only when a changed path matches it
 //   files        a pattern; the changed paths that match replace {files} in the
 //                command, and the check is skipped when none do
@@ -15,7 +15,16 @@
 //                only those once. A pass then makes them flaky, not failed: a
 //                failure in a file the change never touched is often a timer
 //                or a race.
-// Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check], flaky?: [file] },
+//   outsideSandbox
+//                true for a check that can't run inside Claude Code's sandbox
+//                (it reads a file the sandbox hides, or writes outside the
+//                worktree). A plain call leaves it out and names it in
+//                leftForOutside; a second call with --outside-sandbox, itself
+//                started outside the sandbox, runs only these. One that still
+//                meets the sandbox is in couldNotRun, never in failures: it
+//                says nothing about the code. --only runs any check it names.
+// Prints { ok, failures: [{ check, output }], passed: [check], skipped: [check], flaky?: [file],
+// couldNotRun?: [{ check, output }], leftForOutside?: [check] },
 // or { ok: false, busy: true, note } when another heavy process kept the machine.
 //
 // Every check runs at the root of the worktree the command was started in
@@ -108,8 +117,20 @@ const failures = []
 const passed = []
 const skipped = []
 const flaky = []
+const couldNotRun = []
+const leftForOutside = []
+const outsideCall = process.argv.includes('--outside-sandbox')
+const REFUSED = /\bEPERM\b|operation not permitted/i
+const fails = (check, command, output) =>
+  check.outsideSandbox && REFUSED.test(output)
+    ? couldNotRun.push({ check: check.name, command, output: tail(output) })
+    : failures.push({ check: check.name, command, output: tail(output) })
 for (const check of config.checks) {
   if (only && !only.includes(check.name)) continue
+  if (!only && Boolean(check.outsideSandbox) !== outsideCall) {
+    if (!outsideCall) leftForOutside.push(check.name)
+    continue
+  }
   if (check.when && !files.some((f) => new RegExp(check.when).test(f))) {
     skipped.push(check.name)
     continue
@@ -132,7 +153,7 @@ for (const check of config.checks) {
     ? [...new Set([...r.output.matchAll(new RegExp(check.rerunFailed.pattern, 'gm'))].map((m) => m[1]).filter(Boolean))]
     : []
   if (!failing.length) {
-    failures.push({ check: check.name, command, output: tail(r.output) })
+    fails(check, command, r.output)
     continue
   }
   const rerun = withPort(check.rerunFailed.command, port).replace('{files}', failing.map(quote).join(' '))
@@ -140,16 +161,18 @@ for (const check of config.checks) {
   if (again.status === 0) {
     passed.push(check.name)
     flaky.push(...failing)
-  } else failures.push({ check: check.name, command: rerun, output: `Failing: ${failing.join(', ')}\n${tail(again.output)}` })
+  } else fails(check, rerun, `Failing: ${failing.join(', ')}\n${tail(again.output)}`)
 }
 console.info(
   JSON.stringify(
     {
-      ok: failures.length === 0,
+      ok: failures.length === 0 && couldNotRun.length === 0,
       failures,
       passed,
       skipped,
       ...(flaky.length ? { flaky } : {}),
+      ...(couldNotRun.length ? { couldNotRun } : {}),
+      ...(leftForOutside.length ? { leftForOutside } : {}),
       changedFiles: files.length,
       ...(config.checks.length ? {} : { note: 'No checks are set in loop.config.json.' }),
     },

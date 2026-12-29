@@ -108,6 +108,8 @@ export function stubs(behaviour = {}) {
     if (/^control:update/.test(l)) return stdout(behaviour.update?.(l) ?? { ok: true, updated: false })
     if (l === 'control:finish') return stdout({ ok: true, killed: [] })
     if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
+    // behaviour.outside: what the checks run outside the sandbox answer.
+    if (/^control:checks.*-outside$/.test(l)) return stdout(behaviour.outside ?? { ok: true, failures: [], passed: ['build'], skipped: [] })
     if (l.startsWith('control:checks')) {
       if (behaviour.busy && checksRun < behaviour.busy) {
         checksRun += 1

@@ -124,6 +124,8 @@ let CONFIG = {
 // options.long is for a script that can wait or run for more than Bash's 2
 // minutes: slots and checks wait up to 8 for a reset or the machine, ci up to 9
 // for CI, and a push or a merge runs the project's git hooks.
+// options.outside is for the one command the project's settings say can't run
+// inside the sandbox; no other runner is ever told to turn it off.
 // options.raw returns the runner's text as { ok, stdout } for a command that
 // prints no JSON (git); options.agentType runs the relay as another agent type,
 // for a command only that role may run.
@@ -131,7 +133,11 @@ const control = async (cmd, label, phaseName, tries = 2, payload = null, options
   const hash = payload ? sha256(payload.json) : null
   const line = payload ? `${cmd} --sha256 ${hash}` : cmd
   const how = options.long
-    ? ` It can take up to 10 minutes, so call Bash with its timeout parameter set to 600000 (milliseconds), in the foreground and not in the background.`
+    ? ` It can take up to 10 minutes, so call Bash with its timeout parameter set to 600000 (milliseconds), in the foreground and not in the background.${
+        options.outside
+          ? ` Set Bash's dangerouslyDisableSandbox parameter to true for exactly this command and no other: this project's settings (outsideSandbox in loop.config.json) say these checks can't run inside the sandbox.`
+          : ''
+      }`
     : ''
   const r = await agent(
     payload
@@ -346,8 +352,12 @@ const SCREENS = Boolean(CONFIG.screens)
 const AREAS = Object.keys(CONFIG.reading || {})
 const DOCS = (CONFIG.projectDocs || []).join(', ') || 'the README and the docs folder'
 const CHECKS = `node scripts/loop/checks.mjs --base ${DIFF_BASE}`
+// Checks that can't run inside the sandbox go in a second call.
+const OUTSIDE = (CONFIG.checks || []).filter((c) => c.outsideSandbox).map((c) => c.name)
 // How an agent that runs the check script itself is told to.
-const RUN_CHECKS = `\`${CHECKS}\` (Bash's timeout at 600000)`
+const RUN_CHECKS = OUTSIDE.length
+  ? `\`${CHECKS}\` and then \`${CHECKS} --outside-sandbox\` (Bash's timeout at 600000 for each; for exactly the second command, and no other, set Bash's dangerouslyDisableSandbox to true, because this project's settings say these checks can't run inside the sandbox: ${OUTSIDE.join(', ')})`
+  : `\`${CHECKS}\` (Bash's timeout at 600000)`
 const TRAILER = CONFIG.commitTrailer ? `, ending with the line "${CONFIG.commitTrailer}"` : ''
 const COMMIT_FORM =
   CONFIG.commitStyle === 'conventional'
@@ -814,15 +824,42 @@ const judge = (g) => {
 
 // The check script's failures, one per check, with the error text a fixer
 // starts from. A runner failure counts as a failed check, never as a pass.
+// Checks marked outsideSandbox run in a second call. One the sandbox still
+// refused, or whose call never came back, is in couldNotRun: nothing says the
+// code is at fault, so no fixer starts for it, and it never counts as a pass.
 const runChecks = async (label) => {
-  const call = (name) => control(CHECKS, name, 'Checks', 2, null, { long: true })
+  const inside = await checkCall(CHECKS, label, { long: true })
+  if (!OUTSIDE.length) return inside
+  const outside = await checkCall(`${CHECKS} --outside-sandbox`, `${label}-outside`, { long: true, outside: true })
+  const refused = outside.runnerFailed ? [{ check: OUTSIDE.join(', '), output: outside.reason }] : outside.couldNotRun || []
+  const both = (key) => [...(inside[key] || []), ...(outside[key] || [])]
+  return {
+    ok: inside.ok && outside.ok,
+    failures: [...(inside.failures || []), ...(outside.runnerFailed ? [] : outside.failures || [])],
+    passed: both('passed'),
+    skipped: both('skipped'),
+    ...(both('flaky').length ? { flaky: both('flaky') } : {}),
+    ...(refused.length ? { couldNotRun: refused } : {}),
+  }
+}
+const checkCall = async (cmd, label, options) => {
+  const call = (name) => control(cmd, name, 'Checks', 2, null, options)
   let r = await call(label)
   // Another run's tests hold the machine: wait for them, about 8 minutes a call.
   for (let i = 2; r.busy && i <= BUSY_WAITS; i++) r = await call(`${label}-wait-${i}`)
   if (r.busy) return { ok: false, failures: [{ check: 'machine', output: r.note || 'Another heavy process kept the machine.' }] }
-  if (r.runnerFailed) return { ok: false, failures: [{ check: 'runner', output: r.reason }] }
-  return r
+  if (r.runnerFailed) return { ...r, failures: [{ check: 'runner', output: r.reason }] }
+  return { ...r, failures: r.failures || (r.ok ? [] : [{ check: 'checks', output: r.reason || 'The check script gave no result.' }]) }
 }
+const checksText = (c) =>
+  !c
+    ? 'did not run'
+    : c.ok
+      ? 'pass'
+      : [
+          ...(c.failures.length ? [`FAIL: ${c.failures.map((f) => f.check).join(', ')}`] : []),
+          ...(c.couldNotRun ? [`could not run here: ${c.couldNotRun.map((f) => f.check).join(', ')}, which says nothing about the code`] : []),
+        ].join('; ')
 // Takes in what other runs merged into the base branch, so the checks and
 // gates judge the change as it will merge. A conflict, or two migrations with
 // one number, goes to a fixer once. Returns { updated } or { reason }.
@@ -1359,7 +1396,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
       )
       if (review && review.findings.length) {
         const fix = await runFixer(
-          `Fix the fresh review's findings for tasks ${built.map((t) => t.id).join(', ')}, in their files (${built.flatMap((t) => t.files).join(', ')}):\n${review.findings.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}\n\nFix every blocker and major and the quick safe minors, re-run the checks they touch, and commit as ${COMMIT_FORM}${TRAILER}. If a finding is wrong, say why. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation goes in notFixed as a decision for the lead.`,
+          `Fix the fresh review's findings for tasks ${built.map((t) => t.id).join(', ')}, in their files (${built.flatMap((t) => t.files).join(', ')}):\n${review.findings.map((f) => `- [${f.severity}] ${f.where}: ${f.problem} (${f.evidence}) Fix: ${f.fix}`).join('\n')}\n\nFix every blocker and major and the quick safe minors, re-run the checks they touch (the check script is ${RUN_CHECKS}), and commit as ${COMMIT_FORM}${TRAILER}. If a finding is wrong, say why. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation goes in notFixed as a decision for the lead.`,
           { label: `fix:review-${name}${suffix}`, phase: 'Build', schema: FIX },
         )
         log(
@@ -1751,7 +1788,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
   const fixPrompt = (t, round) => `Fix round ${round}, task ${taskBrief(t)}
 
 Start by running \`${contextCmd(t)}\` and read the file it writes: it replaces reading the docs in full.${t.files.length ? '' : ' This task owns no file up front: change only the files the failing checks name.'}
-Fix every finding above, starting from its evidence. If one is wrong, say why in notes and leave it. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation is a follow-up with decision: true. Then ${builderChecks(t)}, and run the checks the findings name, one heavy process at a time under the machine's lock. Don't commit: the loop commits after the round. Stop at about ${FIXER_CAP} tool calls: if the task isn't finished by then, return status "partial" with what is left in notes. List every change you need in a file you don't own as a follow-up.`
+Fix every finding above, starting from its evidence. If one is wrong, say why in notes and leave it. Never make a check pass by moving the bar: a change to a budget, baseline, threshold, waiver or test expectation is a follow-up with decision: true. Then ${builderChecks(t)}, and run the checks the findings name, one heavy process at a time under the machine's lock. The check script is ${RUN_CHECKS}; add \`--only <check>\` for one check. Don't commit: the loop commits after the round. Stop at about ${FIXER_CAP} tool calls: if the task isn't finished by then, return status "partial" with what is left in notes. List every change you need in a file you don't own as a follow-up.`
   // Fix tasks are built like any wave: those whose dependencies are done and
   // whose files don't overlap, side by side.
   const buildFixes = async (round, fixTasks) => {
@@ -1989,7 +2026,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
     phase('Document')
     result.report = await run(
       'integrator',
-      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory.\nChecks: ${result.checks ? (result.checks.ok ? 'pass' : `FAIL: ${result.checks.failures.map((f) => f.check).join(', ')}`) : 'did not run'}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}\nMinor findings (for ${OWNER}; no fixer was sent): ${result.minor.join('; ') || 'none'}`,
+      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory. If you run the check script yourself, run ${RUN_CHECKS}.\nChecks: ${checksText(result.checks)}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}\nMinor findings (for ${OWNER}; no fixer was sent): ${result.minor.join('; ') || 'none'}`,
       { label: 'document', phase: 'Document', schema: DOC },
     )
     // The categories run's report was refused when the agent wrote it, and the
@@ -2016,7 +2053,10 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
     // re-reading the diff to say so cost 4.8M tokens over Minerva's four passes.
     const certain = [
       ...(risk.runnerFailed ? [] : risk.reasons || []),
-      ...(result.checks && !result.checks.ok ? [`Checks still fail: ${result.checks.failures.map((f) => f.check).join(', ')}`] : []),
+      ...(result.checks && result.checks.failures.length ? [`Checks still fail: ${result.checks.failures.map((f) => f.check).join(', ')}`] : []),
+      ...(result.checks && result.checks.couldNotRun
+        ? [`Could not run here: ${result.checks.couldNotRun.map((c) => `${c.check} (${c.output.trim().slice(-200)})`).join('; ')}. That says nothing about the code.`]
+        : []),
       ...(!ciPassed(result.ci) ? [`CI is ${result.ci ? result.ci.state : 'not run'}${result.ci && result.ci.reason ? `: ${result.ci.reason}` : ''}`] : []),
       ...(result.verifyStopped ? [`No gate ran: ${result.verifyStopped}`] : []),
       ...result.gates.filter(failed).map((g) => `Gate ${g.gate} fails: ${g.summary}`),
@@ -2032,7 +2072,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
         result.checks = await runChecks('checks-merge')
         const missingProjects = (result.ci && result.ci.missingProjects) || []
         result.ci = { ...(await runCi('merge')), missingProjects }
-        if (!result.checks.ok) certain.push(`Checks fail with the newest ${BASE}: ${result.checks.failures.map((f) => f.check).join(', ')}`)
+        if (!result.checks.ok) certain.push(`Checks with the newest ${BASE}: ${checksText(result.checks)}`)
         if (!ciPassed(result.ci)) certain.push(`CI is ${result.ci.state} with the newest ${BASE}`)
       }
     }
@@ -2048,7 +2088,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
     const handBack = async () => {
       const passing = result.gates.filter((g) => g.pass).map((g) => g.gate)
       const tested = [
-        ...(result.checks ? [`Checks: ${result.checks.ok ? 'pass' : `fail (${result.checks.failures.map((f) => f.check).join(', ')})`}`] : []),
+        ...(result.checks ? [`Checks: ${checksText(result.checks)}`] : []),
         ...(result.ci ? [`CI: ${result.ci.state}${result.ci.prUrl ? ` (${result.ci.prUrl})` : ''}`] : []),
         ...(passing.length ? [`Gates passing: ${passing.join(', ')}`] : []),
       ]

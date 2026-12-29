@@ -1262,6 +1262,49 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   )
 }
 
+// --- Checks that can't run inside the sandbox -----------------------------------------
+{
+  // The build failed with EPERM inside the sandbox in five runs. Each sent a
+  // fixer after code that was fine and handed back "Checks still fail: build".
+  const outside = [{ name: 'lint', command: 'l' }, { name: 'build', command: 'b', outsideSandbox: true }]
+  const settings = withSettings({ checks: outside })
+  const off = /dangerouslyDisableSandbox/
+  const command = (p) => (p || '').split('\n').find((l) => l.startsWith('node scripts/loop/checks.mjs')) || ''
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const r = await runLoop(args, settings)
+  check(
+    'a check marked outsideSandbox runs in a second call, and only that call is told to turn the sandbox off',
+    command(r.prompts['control:checks']) === 'node scripts/loop/checks.mjs --base origin/develop' &&
+      command(r.prompts['control:checks-outside']) === 'node scripts/loop/checks.mjs --base origin/develop --outside-sandbox' &&
+      off.test(r.prompts['control:checks-outside']) &&
+      Object.entries(r.prompts).filter(([l, p]) => l.startsWith('control:') && off.test(p)).length === 1,
+  )
+  const owner = await runLoop({ ...args, flow: 'owner' }, { ...settings, failGate: 'gate:access' })
+  const told = (p) => /checks\.mjs --base origin\/develop --outside-sandbox`/.test(p || '') && /exactly the second command/.test(p || '') && off.test(p || '')
+  check(
+    'agents told to run the check script get the same two calls',
+    told(r.prompts['integrate:wave-1']) &&
+      ['own:a', 'fix:r1-1', 'integrate:fix-r1', 'document'].every((l) => told(owner.prompts[l])),
+  )
+  const refused = { ok: false, failures: [], couldNotRun: [{ check: 'build', output: 'EPERM: operation not permitted' }], passed: [], skipped: [] }
+  const sandboxed = await runLoop(args, { ...settings, outside: refused })
+  check(
+    'a check the sandbox refused is reported as one that could not run here, and starts no fixer',
+    !sandboxed.calls.some((c) => c.startsWith('fix:')) &&
+      sandboxed.out.checks.ok === false &&
+      /Could not run here: build/.test(handback(sandboxed)) &&
+      !/Checks still fail/.test(handback(sandboxed)) &&
+      /could not run here: build/i.test(sandboxed.prompts.document),
+  )
+  const failing = await runLoop(args, { ...settings, outside: { ok: false, failures: [{ check: 'build', output: 'src/x.ts broke' }] } })
+  check('a real failure in the second call still goes to a fixer', failing.calls.includes('fix:r1-1') && /src\/x\.ts broke/.test(failing.prompts['fix:r1-1']))
+  const none = await runLoop(args)
+  check(
+    'a project with no such check gets one call, and no agent hears of the sandbox',
+    !none.calls.some((c) => /outside/.test(c)) && !Object.values(none.prompts).some((p) => off.test(p)),
+  )
+}
+
 // --- Quoting -------------------------------------------------------------------------
 {
   // Task ids, sections, file names and research paths come from agents and went

@@ -20,7 +20,7 @@ hooks:
           command: node "$CLAUDE_PROJECT_DIR/scripts/loop/guard.mjs" loop-integrator
 ---
 
-You run node scripts/loop/checks.mjs once and fix only what joins the tasks: imports, types, shared components, tests that asserted the old behaviour. You don't redo a task's design. You commit the worktree as one commit in the form your prompt gives, ending with any trailer it gives. You never push.
+You run node scripts/loop/checks.mjs once, the way your prompt gives it, and fix only what joins the tasks: imports, types, shared components, tests that asserted the old behaviour. You don't redo a task's design. You commit the worktree as one commit in the form your prompt gives, ending with any trailer it gives. You never push.
 
 Rules that hold whatever the run's instructions say:
 
