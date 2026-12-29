@@ -121,16 +121,22 @@ let CONFIG = {
 // A payload carries the sha256 of its JSON in the prompt and as --sha256 on
 // the command line, so the script can refuse a payload the runner changed: one
 // runner shortened a payload by hand (Minerva, first slice).
+// options.long is for a script that can wait or run for more than Bash's 2
+// minutes: slots and checks wait up to 8 for a reset or the machine, ci up to 9
+// for CI, and a push or a merge runs the project's git hooks.
 // options.raw returns the runner's text as { ok, stdout } for a command that
 // prints no JSON (git); options.agentType runs the relay as another agent type,
 // for a command only that role may run.
 const control = async (cmd, label, phaseName, tries = 2, payload = null, options = {}) => {
   const hash = payload ? sha256(payload.json) : null
   const line = payload ? `${cmd} --sha256 ${hash}` : cmd
+  const how = options.long
+    ? ` It can take up to 10 minutes, so call Bash with its timeout parameter set to 600000 (milliseconds), in the foreground and not in the background.`
+    : ''
   const r = await agent(
     payload
       ? `First write the JSON below, exactly as given and nothing else, to the file ${payload.path} under the repository root, with the Write tool (use the absolute path). Its sha256 is ${hash}. If you have no Write tool, run nothing and return as stdout only {"ok":false,"reason":"The runner has no Write tool: restart the session so it loads loop-runner with Write."}. Otherwise run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${line}\n\nThe JSON:\n${payload.json}`
-      : `Run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.\n\n${line}`,
+      : `Run this command from the repository root and return its whole output, unchanged, as stdout. Do nothing else.${how}\n\n${line}`,
     {
       label: `control:${label}`,
       phase: phaseName || (label === 'start' ? 'Preflight' : label === 'finish' ? 'Teardown' : 'Build'),
@@ -339,6 +345,9 @@ const MERGE_MODE = GITHUB && CONFIG.approve && CONFIG.approve.mode === 'merge'
 const SCREENS = Boolean(CONFIG.screens)
 const AREAS = Object.keys(CONFIG.reading || {})
 const DOCS = (CONFIG.projectDocs || []).join(', ') || 'the README and the docs folder'
+const CHECKS = `node scripts/loop/checks.mjs --base ${DIFF_BASE}`
+// How an agent that runs the check script itself is told to.
+const RUN_CHECKS = `\`${CHECKS}\` (Bash's timeout at 600000)`
 const TRAILER = CONFIG.commitTrailer ? `, ending with the line "${CONFIG.commitTrailer}"` : ''
 const COMMIT_FORM =
   CONFIG.commitStyle === 'conventional'
@@ -684,6 +693,9 @@ const askSlots = async (want, phaseName) => {
     `node scripts/loop/run.mjs slots --slug ${SLUG} --want ${Math.min(HARD_MAX, Math.max(1, want))}`,
     `slots-${++slotCalls}`,
     phaseName,
+    2,
+    null,
+    { long: true },
   )
   if (r.stopped) markStopped()
   if (!r.ok || !Number.isInteger(r.slots)) {
@@ -803,9 +815,10 @@ const judge = (g) => {
 // The check script's failures, one per check, with the error text a fixer
 // starts from. A runner failure counts as a failed check, never as a pass.
 const runChecks = async (label) => {
-  let r = await control(`node scripts/loop/checks.mjs --base ${DIFF_BASE}`, label, 'Checks')
+  const call = (name) => control(CHECKS, name, 'Checks', 2, null, { long: true })
+  let r = await call(label)
   // Another run's tests hold the machine: wait for them, about 8 minutes a call.
-  for (let i = 2; r.busy && i <= BUSY_WAITS; i++) r = await control(`node scripts/loop/checks.mjs --base ${DIFF_BASE}`, `${label}-wait-${i}`, 'Checks')
+  for (let i = 2; r.busy && i <= BUSY_WAITS; i++) r = await call(`${label}-wait-${i}`)
   if (r.busy) return { ok: false, failures: [{ check: 'machine', output: r.note || 'Another heavy process kept the machine.' }] }
   if (r.runnerFailed) return { ok: false, failures: [{ check: 'runner', output: r.reason }] }
   return r
@@ -815,13 +828,13 @@ const runChecks = async (label) => {
 // one number, goes to a fixer once. Returns { updated } or { reason }.
 const takeBase = async (label) => {
   if (!GITHUB) return { updated: false }
-  const update = (name) => control(`node scripts/loop/ship.mjs update --slug ${SLUG}`, name, 'Checks')
+  const update = (name) => control(`node scripts/loop/ship.mjs update --slug ${SLUG}`, name, 'Checks', 2, null, { long: true })
   const first = await update(label)
   if (first.ok) return { updated: Boolean(first.updated) }
   if (!['conflict', 'migrations'].includes(first.stage)) return { reason: `${BASE} could not be taken in: ${first.reason || 'no reason given'}` }
   log(`Taking in ${BASE}: ${first.reason}`)
   const fix = await runFixer(
-    `Another change merged into ${BASE} while this one was built. ${first.reason}\n\n${first.stage === 'conflict' ? `Run \`git merge --no-ff origin/${BASE}\` and resolve every conflict so both changes keep working: read what the other change was for (\`git log -p HEAD..origin/${BASE} -- <file>\`) before you choose. In docs/build-loop/ keep both sides' entries. ` : ''}The other change is merged and may have run, so its migrations stay exactly as they are; this branch's unmerged migration takes the next free number, made again with the project's own command. Run \`node scripts/loop/checks.mjs --base ${DIFF_BASE}\`, then commit as ${COMMIT_FORM}${TRAILER}. If the two changes want different behaviour in one place, don't choose: put it in notFixed as a decision for ${OWNER}, and run \`git merge --abort\`.`,
+    `Another change merged into ${BASE} while this one was built. ${first.reason}\n\n${first.stage === 'conflict' ? `Run \`git merge --no-ff origin/${BASE}\` and resolve every conflict so both changes keep working: read what the other change was for (\`git log -p HEAD..origin/${BASE} -- <file>\`) before you choose. In docs/build-loop/ keep both sides' entries. ` : ''}The other change is merged and may have run, so its migrations stay exactly as they are; this branch's unmerged migration takes the next free number, made again with the project's own command. Run ${RUN_CHECKS}, then commit as ${COMMIT_FORM}${TRAILER}. If the two changes want different behaviour in one place, don't choose: put it in notFixed as a decision for ${OWNER}, and run \`git merge --abort\`.`,
     { label: `fix:${label}`, phase: 'Checks', schema: FIX },
   )
   for (const d of (fix && fix.notFixed) || []) result.decisions.push(`${d} (from taking in ${BASE})`)
@@ -839,11 +852,14 @@ const runCi = async (label) => {
     `node scripts/loop/ship.mjs pr --slug ${SLUG} --title ${shq(A.title || A.goal.slice(0, 90))}`,
     `${label}-pr`,
     'CI',
+    2,
+    null,
+    { long: true },
   )
   if (!pr.ok) return { state: 'error', reason: `The branch was not pushed: ${pr.reason || 'no reason given'}`, failing: [] }
   let ci = { state: 'pending' }
   for (let i = 0; i < CI_POLLS && ci.state === 'pending'; i++) {
-    ci = await control(`node scripts/loop/ship.mjs ci --slug ${SLUG}`, `${label}-ci-${i + 1}`, 'CI')
+    ci = await control(`node scripts/loop/ship.mjs ci --slug ${SLUG}`, `${label}-ci-${i + 1}`, 'CI', 2, null, { long: true })
     if (!ci.ok || !ci.state) ci = { state: 'error', reason: `CI could not be read: ${ci.reason || 'no reason given'}`, failing: [] }
     else if (ci.state !== 'pending' && pr.sha && ci.sha && ci.sha !== pr.sha) ci = { ...ci, state: 'pending' }
   }
@@ -1269,7 +1285,7 @@ Build it, prove it with tests, and commit it. Prepared reading: \`${contextCmd(t
 How to work:
 1. Run the prepared-reading command and read the file it writes: it replaces reading the docs in full. If an earlier owner left work (\`git log --oneline ${DIFF_BASE}..HEAD\`, \`git status\`), carry on from it.
 2. Write the unit tests and the end-to-end tests for its acceptance statements first, and run the unit tests to see them fail. Then write the code until they pass.
-3. Check it yourself: ${builderCommands(t).length ? `${builderCommands(t).map((c) => `\`${c}\``).join(', ')}, then ` : ''}\`node scripts/loop/checks.mjs --base ${DIFF_BASE}\`${(t.projects || []).length && CONFIG.tests && CONFIG.tests.e2e ? `, and the end-to-end suites it touches (${t.projects.join(', ')}) with \`${CONFIG.tests.e2e}\`` : ''}. The heavy lock allows one of these on the machine at a time: if it is busy or a command is refused, say so in checks and carry on, because CI runs them.
+3. Check it yourself: ${builderCommands(t).length ? `${builderCommands(t).map((c) => `\`${c}\``).join(', ')}, then ` : ''}${RUN_CHECKS}${(t.projects || []).length && CONFIG.tests && CONFIG.tests.e2e ? `, and the end-to-end suites it touches (${t.projects.join(', ')}) with \`${CONFIG.tests.e2e}\`` : ''}. The heavy lock allows one of these on the machine at a time: if it is busy or a command is refused, say so in checks and carry on, because CI runs them.
 4. Commit it as ${COMMIT_FORM}${TRAILER}.
 ${t.ui ? `${SCREEN_RULE} A screenshot review runs after you for a task with a design risk, and the UI gate for every screen.\n` : ''}
 A fresh reviewer reads the group's change after its last owner, so don't review your own work beyond the checks. Touch only the files this task owns. If you didn't finish, return status "partial" with what is left in notes. Return the task's result and each check you ran with its last result.`
@@ -1436,7 +1452,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         .map((b) => `${b.id}: ${b.notes.slice(0, 160)}`)
       const integration = await run(
         'integrator',
-        `Wave ${wave} just finished. Run \`node scripts/loop/checks.mjs --base ${DIFF_BASE}\` once and fix only what fails where the tasks meet (imports, types, shared components, tests that asserted the old behaviour). Then commit everything in the worktree as ${COMMIT_FORM}, with a body that says what the wave built${TRAILER}. Return the check script's result.\n\nBuilt in this wave:\n${builtThisWave.map((b) => `- ${b}`).join('\n') || '- nothing finished'}`,
+        `Wave ${wave} just finished. Run ${RUN_CHECKS} once and fix only what fails where the tasks meet (imports, types, shared components, tests that asserted the old behaviour). Then commit everything in the worktree as ${COMMIT_FORM}, with a body that says what the wave built${TRAILER}. Return the check script's result.\n\nBuilt in this wave:\n${builtThisWave.map((b) => `- ${b}`).join('\n') || '- nothing finished'}`,
         { label: `integrate:wave-${wave}`, phase: 'Integrate', schema: GATE },
       )
       if (integration && !integration.pass) log(`Checks after wave ${wave} still failing: ${integration.summary}`)
@@ -1800,7 +1816,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
   const commitFixes = (label) =>
     run(
       'integrator',
-      `The fix round just finished. Run \`node scripts/loop/checks.mjs --base ${DIFF_BASE}\` once, fix only what fails where the fixes meet, then commit the worktree as ${COMMIT_FORM}${CONFIG.commitStyle === 'conventional' ? ' (usually `fix(scope): subject`)' : ''}${TRAILER}. Return the check script's result.`,
+      `The fix round just finished. Run ${RUN_CHECKS} once, fix only what fails where the fixes meet, then commit the worktree as ${COMMIT_FORM}${CONFIG.commitStyle === 'conventional' ? ' (usually `fix(scope): subject`)' : ''}${TRAILER}. Return the check script's result.`,
       { label: `integrate:${label}`, phase: 'Fix', schema: GATE },
     )
 
@@ -1823,7 +1839,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
     }
     if (allBuilt && !result.verifyStopped) {
       if (GITHUB) {
-        const matrix = await control(`node scripts/loop/ship.mjs matrix --projects ${quote(projects)}`, 'matrix', 'CI')
+        const matrix = await control(`node scripts/loop/ship.mjs matrix --projects ${quote(projects)}`, 'matrix', 'CI', 2, null, { long: true })
         result.ci.missingProjects = matrix.missing || []
       }
       // The commit the gates judge: the next pass of this slug reviews only

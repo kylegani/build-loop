@@ -1246,6 +1246,22 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   check('settings with no hash stop the run too', Boolean(await stops({ ...START, configSha256: null })))
 }
 
+{
+  // The runner gave ship.mjs ci Bash's default 2 minutes. The script waits up to
+  // 9, so CI read as an error and every gate was skipped.
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a'), task('b')] })
+  const says = (label) => /timeout parameter set to 600000/.test(r.prompts[label] || '') && /not in the background/.test(r.prompts[label] || '')
+  check(
+    'a runner gives a script that can wait or run long the whole 10 minutes',
+    ['control:slots-1', 'control:update', 'control:checks', 'control:verify-pr', 'control:verify-ci-1'].every(says),
+  )
+  check('and a quick script is asked for as before', ['control:start', 'control:state-1', 'control:risk'].every((l) => r.prompts[l] && !says(l)))
+  check(
+    'an agent told to run the check script is given the same time',
+    /checks\.mjs --base origin\/develop`[^.]*timeout at 600000/.test(r.prompts['integrate:wave-1']),
+  )
+}
+
 // --- Quoting -------------------------------------------------------------------------
 {
   // Task ids, sections, file names and research paths come from agents and went
