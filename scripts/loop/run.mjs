@@ -22,6 +22,10 @@
 //             another run, and a sha256 of the settings (configSha256), which
 //             the workflow checks. Refuses a copy of the loop whose files differ
 //             from what install.mjs recorded, or are missing
+//             On macOS it also starts awake, below, unless keepAwake is false
+//   awake     --slug s                     keep the Mac from sleeping while the run is
+//                                          registered and heard from; started by start,
+//                                          and ends by itself soon after finish
 //   heartbeat --slug s                     say the run is still working (the guard does
 //                                          too, on its agents' commands)
 //   slots     --slug s --want n            how many agents this run may use now, of the
@@ -55,10 +59,12 @@
 //   finish    --slug s --run r [--flow f] [--dir d]
 //                                          kill what the run's agents left running,
 //                                          release locks, write the cost report
-import { execFileSync, execSync, spawnSync } from 'node:child_process'
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { claimLock, releaseLock } from './lib/heavy-lock.mjs'
 import {
   COSTS_FILE,
   HEAVY_LOCK,
@@ -398,6 +404,8 @@ if (command === 'start') {
     config,
   )
   if (registered.reason) out({ ok: false, reason: registered.reason })
+  if (config.keepAwake !== false && process.platform === 'darwin')
+    spawn(process.execPath, [fileURLToPath(import.meta.url), 'awake', '--slug', slug], { cwd: LOOP_DIR, detached: true, stdio: 'ignore' }).unref()
   const state = readJson(statePath(slug), { tasks: {} })
   const done = Object.entries(state.tasks)
     .filter(([, t]) => t.status === 'done')
@@ -439,6 +447,23 @@ if (command === 'start') {
     warnings: [...warnings, ...repeatWarnings(proposals)],
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
   })
+}
+
+if (command === 'awake') {
+  // A process of its own that watches the run's record, because finish can't
+  // stop one started by an earlier command: the sandbox lets a command signal
+  // only what it started itself. caffeinate is tied to this process (-w), so
+  // it can't outlive it either.
+  const slug = opt('slug')
+  const lock = join(LOOP_DIR, `awake-${slug}.lock`)
+  if (claimLock(lock, { what: `keeping the Mac awake for ${slug}`, pid: process.pid, since: new Date().toISOString() })) process.exit(0)
+  process.on('exit', () => releaseLock(lock))
+  spawn('caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => process.exit(0))
+  for (;;) {
+    const run = readRun(slug)
+    if (!run || (run.pid && !alive(run.pid)) || Date.now() - Date.parse(run.heartbeat) > 2 * 60 * 60_000) process.exit(0)
+    await new Promise((done) => setTimeout(done, 3000))
+  }
 }
 
 if (command === 'heartbeat') {

@@ -67,7 +67,8 @@ export function makeRepo({ config = {}, files = {}, env = {} } = {}) {
   git('init', '-q', '-b', 'main')
   cpSync(SCRIPTS, join(root, 'scripts/loop'), { recursive: true })
   write('.gitignore', '.loop/\nnode_modules/\n')
-  write('.claude/workflows/loop.config.json', JSON.stringify(config, null, 2))
+  // A test's run keeps no Mac awake unless the test is about that.
+  write('.claude/workflows/loop.config.json', JSON.stringify({ keepAwake: false, ...config }, null, 2))
   for (const [path, text] of Object.entries(files)) write(path, text)
   commit('start')
   return { root, env: runEnv, sh, git, write, commit, run, remove: () => rmSync(root, { recursive: true, force: true }) }

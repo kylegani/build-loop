@@ -2,7 +2,7 @@
 //   node --test scripts/loop/run.test.mjs
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import { loopFileHash, MANIFEST } from './lib/loop-config.mjs'
@@ -214,6 +214,66 @@ describe('run.mjs start and the settings it prints', () => {
     const { json } = startRun(r)
     assert.equal(json.config.checks[0].command, 'test 4321')
     assert.equal(json.configSha256, sha256(JSON.stringify(json.config)))
+  })
+})
+
+// A run once slept with the Mac: a wait of 9 minutes came back after 6 hours.
+describe('run.mjs start keeps a Mac awake', { skip: process.platform !== 'darwin' && 'macOS only' }, () => {
+  // A stand-in for caffeinate that notes its arguments and ends with the process it is tied to.
+  const FAKE = `#!/usr/bin/env node
+require('node:fs').appendFileSync('LOG', process.pid + ' ' + process.argv.slice(2).join(' ') + '\\n')
+const tied = Number(process.argv[process.argv.indexOf('-w') + 1])
+setInterval(() => { try { process.kill(tied, 0) } catch { process.exit(0) } }, 100)`
+  const awakeRepo = (config = {}) => {
+    const r = repo({ config: { keepAwake: true, ...config } })
+    const log = join(r.root, '.loop/caffeinate.log')
+    r.write('.loop/bin/caffeinate', FAKE.replace('LOG', log))
+    chmodSync(join(r.root, '.loop/bin/caffeinate'), 0o755)
+    r.git('checkout', '-q', '-b', 'loop/s')
+    const env = { ...r.env, PATH: `${join(r.root, '.loop/bin')}:${process.env.PATH}` }
+    return { r, start: () => r.run('run.mjs', ['start', '--slug', 's', '--run', 'r1'], { env }), lines: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []) }
+  }
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const soon = async (test) => {
+    for (let i = 0; i < 120 && !test(); i++) await new Promise((done) => setTimeout(done, 100))
+    return test()
+  }
+
+  it('from start to finish, once however often start is asked, and leaves nothing behind', async () => {
+    const { r, start, lines } = awakeRepo()
+    assert.equal(start().json?.ok, true)
+    assert.ok(await soon(() => lines().length === 1), 'caffeinate never started')
+    assert.equal(start().json?.ok, true)
+    const [pid, , , keeper] = lines()[0].split(' ').map(Number)
+    assert.match(lines()[0], /^\d+ -i -w \d+$/)
+    assert.ok(alive(pid) && alive(keeper))
+    r.run('run.mjs', ['finish', '--slug', 's', '--run', 'r1'])
+    assert.ok(await soon(() => !alive(pid) && !alive(keeper)), 'it was left behind after finish')
+    assert.equal(lines().length, 1)
+  })
+
+  it('until nothing was heard from the run for 2 hours, when it ended without finish', async () => {
+    const { r, start, lines } = awakeRepo()
+    assert.equal(start().json?.ok, true)
+    assert.ok(await soon(() => lines().length === 1), 'caffeinate never started')
+    const file = join(r.root, '.loop/active/s.json')
+    const heartbeat = new Date(Date.now() - 121 * 60_000).toISOString()
+    r.write('.loop/active/s.json', JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), heartbeat }))
+    assert.ok(await soon(() => !alive(Number(lines()[0].split(' ')[0]))), 'it holds a Mac awake for a dead run')
+  })
+
+  it('not when the project turned it off', async () => {
+    const { start, lines } = awakeRepo({ keepAwake: false })
+    assert.equal(start().json?.ok, true)
+    await new Promise((done) => setTimeout(done, 1000))
+    assert.deepEqual(lines(), [])
   })
 })
 

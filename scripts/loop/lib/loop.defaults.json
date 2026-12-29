@@ -70,6 +70,8 @@
   "budgetTokensWhy": "Context tokens one run may read. Over it, the build pauses after a wave and fix rounds stop; the same slug resumes.",
   "abandonedLockMinutes": 30,
   "abandonedLockMinutesWhy": "A run's lock counts as abandoned when its heartbeat is older than this.",
+  "keepAwake": true,
+  "keepAwakeWhy": "On macOS, a run keeps the Mac from sleeping while it works (caffeinate -i), from start to finish. One run slept with the machine: a wait of 9 minutes came back after 6 hours, and browser checks timed out. It ends within seconds of finish, when the session that started the run ends, or 2 hours after anything was last heard from the run. Closing the lid still puts a Mac to sleep.",
   "auditEvery": 3,
   "auditEveryWhy": "Run the loop in audit mode after every few feature runs, so debt already in the code shows up before a person finds it.",
   "softCaps": {
