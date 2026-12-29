@@ -1451,6 +1451,147 @@ const ownerArgs = (more) => ({ goal: 'g', flow: 'owner', stages: ALL, tasks: [ta
   check('and with the gates run it starts as before', /^# Handed back to Sam/.test(first(ran)))
 }
 
+// --- A hand-back built from the latest results ----------------------------------------
+const passedRun = (more) => ({ command: 'npm run e2e', passed: true, result: '276 passed, 0 failed', ...more })
+/** What the document step answers when it settles the open item whose line matches. */
+const settles = (pattern, how) => (prompt) => ({ settled: [{ id: (prompt.split('\n').find((l) => /^- O\d+ /.test(l) && pattern.test(l)) || '').split(' ')[1], how }] })
+const section = (text, title) => ((text.replaceAll('\\n', '\n').split(`## ${title}`)[1] || '').split('\n## ')[0])
+{
+  // A gate whose finding was "run the suite" stayed failed after a fixer ran it
+  // and it passed, because no commit had touched the file it cited.
+  const cites = major('nobody ran it', 'e2e/x.spec.ts')
+  const base = { gates: { 'gate:tests': { pass: false, findings: [cites] } }, touched: [], risk: ['money: x'] }
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const proved = await runLoop(args, { ...base, fix: (l) => built(l, { notes: 'I ran the suite.', ran: [passedRun({ proves: ['F1'] })] }) })
+  check(
+    'a finding whose fix is to run something is rechecked on the proof that it ran and passed, and can be cleared',
+    /276 passed, 0 failed/.test(proved.prompts['recheck:tests'] || '') && proved.out.gates.find((g) => g.gate === 'tests').pass === true,
+  )
+  const failedRun = await runLoop(args, { ...base, fix: (l) => built(l, { ran: [passedRun({ proves: ['F1'], passed: false, result: '3 failed' })] }) })
+  const unnamed = await runLoop(args, { ...base, fix: (l) => built(l, { ran: [passedRun({ proves: ['F9'] })] }) })
+  check(
+    'a run that failed, or that proves another finding, clears nothing',
+    [failedRun, unnamed].every((r) => !r.calls.includes('recheck:tests') && r.out.gates.find((g) => g.gate === 'tests').pass === false),
+  )
+  // The report told the owner the suite had never been seen to pass.
+  check(
+    'the document step and the hand-back are given what the fixers did and what they ran',
+    /I ran the suite\./.test(proved.prompts.document) &&
+      /npm run e2e: passed \(276 passed, 0 failed\)/.test(proved.prompts.document) &&
+      /I ran the suite\./.test(section(handback(proved), 'What the fixers did')) &&
+      /npm run e2e: passed \(276 passed, 0 failed\)/.test(section(handback(proved), 'What was tested')),
+  )
+}
+{
+  const docs = { ...minor('the README names the old route', 'README.md'), severity: 'minor' }
+  const words = { 'gate:words': { pass: true, findings: [docs] } }
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const r = await runLoop(args, { gates: words, risk: ['money: x'], document: settles(/old route/, 'README.md names the new route now') })
+  check(
+    'a finding the document step fixed is listed as settled, not as open',
+    !/old route/.test(section(handback(r), 'Minor findings still open')) && /old route.*names the new route now/.test(section(handback(r), 'Settled since')),
+  )
+  const failing = await runLoop(args, {
+    gates: { 'gate:words': { pass: false, findings: [major('names the old route', 'README.md')] } },
+    touched: [],
+    fix: (l) => built(l, { followUps: [{ file: 'lib/z.ts', change: 'tidy the helper' }] }),
+    document: settles(/old route/, 'README.md names the new route now'),
+  })
+  check(
+    'a gate whose findings the document step settled says so, stays failed, and hands back',
+    /Gate words failed\. The document step has settled what it found/.test(handback(failing)) &&
+      !/## Open findings/.test(handback(failing)) &&
+      /tidy the helper/.test(section(handback(failing), 'Left by reviews and fixers')) &&
+      !/old route/.test(failing.prompts['control:state-document'].split('The JSON:')[1]) &&
+      !failing.calls.includes('approve'),
+  )
+  const invented = await runLoop(args, { gates: words, risk: ['money: x'], document: () => ({ settled: [{ id: 'O99', how: 'x' }, { id: 'O1', how: '' }] }) })
+  check('an id that was never given, or no word on how, settles nothing', /old route/.test(section(handback(invented), 'Minor findings still open')))
+}
+{
+  const ask = { followUps: [{ file: 'docs/pages.md', change: "Add this to part 3's work so it is not lost", decision: true }] }
+  const r = await runLoop(
+    { goal: 'g', stages: ALL, tasks: [task('a')] },
+    { build: { a: () => built('a', ask) }, document: settles(/part 3's work/, 'docs/pages.md has the section') },
+  )
+  const text = handback(r).replaceAll('\\n', '\n')
+  check(
+    'a decision whose change the document step made is no longer open, and the owner is told who settled it',
+    !/Decision open/.test(text) && /The document step settled this, for Sam to confirm: docs\/pages\.md/.test(text) && !r.calls.includes('approve'),
+  )
+}
+{
+  // The build had passed when the document step ran it. The hand-back still said it failed.
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const document = settles(/typecheck/, 'it passes: npm run typecheck exited 0')
+  const passes = await runLoop(args, { document, risk: ['money: x'], checksFail: (l) => l !== 'control:checks-document' })
+  const saved = passes.prompts['control:state-document'] || ''
+  check(
+    'a check the document step saw pass is run again by script, and the hand-back and the state follow that run',
+    passes.calls.includes('control:checks-document') &&
+      !/Checks still fail/.test(handback(passes)) &&
+      /Checks: pass/.test(handback(passes)) &&
+      /"followUps":\[/.test(saved) &&
+      !/typecheck fails/.test(saved),
+  )
+  const still = await runLoop(args, { document, checksFail: 'always' })
+  check(
+    'when it fails again there, it stays open whatever the document step said',
+    /Checks still fail: typecheck/.test(handback(still)) && !/typecheck/.test(section(handback(still), 'Settled since')),
+  )
+}
+{
+  const stopped = { update: () => ({ ok: false, stage: 'dirty', reason: 'dirty' }) }
+  const r = await runLoop({ goal: 'g', stages: ALL, tasks: [task('a')] }, { ...stopped, document: () => ({ ran: [passedRun({ command: 'npm run lint', result: 'exit 0' })] }) })
+  check(
+    'checks the document step ran are in the hand-back when verify stopped before its own',
+    /npm run lint: passed \(exit 0\)/.test(section(handback(r), 'What was tested')) && !/Nothing ran/.test(handback(r)),
+  )
+}
+{
+  // A reviewer's follow-ups and what a fixer could not fix were at most logged,
+  // so a question for the lead was in neither the state nor the report.
+  const r = await runLoop(ownerArgs({ tasks: [task('a', { designRisk: true })] }), {
+    risk: ['money: x'],
+    review: () => ({ gate: 'review', pass: false, summary: 's', findings: [finding], followUps: ['the list has no empty state'] }),
+    gates: { 'preview:a': { pass: true, findings: [], followUps: ['leaving with unsaved words gives no warning'] } },
+    fixer: (l) => (l === 'fix:review-a' ? { fixed: [], notFixed: ['the limit is a decision for the lead'], changedFiles: [] } : undefined),
+  })
+  const three = [/no empty state/, /unsaved words/, /a decision for the lead/]
+  check(
+    'follow-ups from reviews and previews, and what a fixer left, reach the result, the report and the hand-back',
+    three.every((t) => t.test(JSON.stringify(r.out.left)) && t.test(r.prompts.document) && t.test(section(handback(r), 'Left by reviews and fixers'))),
+  )
+}
+{
+  // Minor findings from previews went to the owner unfixed, a 16px tap target among them.
+  const small = minor('a 16px tap target', 'src/a/button.tsx:4')
+  const preview = { 'preview:a': { pass: true, findings: [small] } }
+  const args = () => ownerArgs({ tasks: [task('a', { designRisk: true })] })
+  const failing = { ...preview, 'gate:access': { pass: false, findings: [major('open to everyone')] } }
+  const r = await runLoop(args(), { gates: failing, touched: ['src/x.ts', 'src/a/button.tsx'], risk: ['money: x'] })
+  check(
+    "a preview's minor finding joins the one fix round, and is closed when a commit touched its file",
+    r.calls.filter((c) => /^fix:r\d+-\d+$/.test(c)).length === 1 &&
+      /16px tap target/.test(r.prompts['fix:r1-1']) &&
+      !/tap target/.test(r.prompts['recheck:access']) &&
+      !r.out.minor.some((m) => /tap target/.test(m)),
+  )
+  const untouched = await runLoop(args(), { gates: failing, risk: ['money: x'] })
+  check('and stays open when none did', /tap target/.test(section(handback(untouched), 'Minor findings still open')))
+  const alone = await runLoop(args(), { gates: preview, risk: ['money: x'] })
+  check(
+    'it never starts a round of its own',
+    !alone.calls.some((c) => c.startsWith('fix:')) && /tap target/.test(section(handback(alone), 'Minor findings still open')),
+  )
+  const again = await runLoop(args(), {
+    ...withSettings({ maxFixRounds: 2 }),
+    gates: { ...preview, 'gate:access': { pass: false, findings: [major('open to everyone')] } },
+    touched: ['src/a/button.tsx'],
+  })
+  check('nor a second one', !again.calls.includes('fix:plan-r2'))
+}
+
 // --- Quoting -------------------------------------------------------------------------
 {
   // Task ids, sections, file names and research paths come from agents and went

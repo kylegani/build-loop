@@ -120,7 +120,7 @@ export function stubs(behaviour = {}) {
         return stdout({ ok: false, busy: true, failures: [], note: 'the machine is busy' })
       }
       checksRun += 1
-      const failing = behaviour.checksFail === 'always' || (behaviour.checksFail === 'once' && checksRun === 1)
+      const failing = behaviour.checksFail === 'always' || (typeof behaviour.checksFail === 'function' && behaviour.checksFail(l)) || (behaviour.checksFail === 'once' && checksRun === 1)
       return stdout(
         failing
           ? { ok: false, failures: [{ check: 'typecheck', output: 'error TS2322 in src/x.ts' }], passed: [], skipped: [] }
@@ -159,6 +159,7 @@ export function stubs(behaviour = {}) {
       if (behaviour.owner) return behaviour.owner(id, l)
       return { tasks: [built(id)], checks: 'checks pass' }
     }
+    if (l.startsWith('review:') && behaviour.review) return behaviour.review(l)
     if (l.startsWith('review:')) return { gate: 'review', pass: !behaviour.reviewFinds, summary: 's', findings: behaviour.reviewFinds ? [finding] : [] }
     if (l === 'spec' && behaviour.spec) return behaviour.spec(prompt)
     if (l.startsWith('build:')) {
@@ -181,7 +182,8 @@ export function stubs(behaviour = {}) {
     // A fix task is built like any task and returns the build schema.
     if (/^fix:r\d+-\d+(-retry)?$/.test(l)) return behaviour.fix ? behaviour.fix(l) : built(l)
     if (l.startsWith('fix')) return { fixed: [], notFixed: [], changedFiles: [] }
-    if (l === 'document') return { recorded: [], reportPath: 'r', report: behaviour.reportText ?? 'r' }
+    // behaviour.document reads the prompt, because the open items' ids are in it.
+    if (l === 'document') return { recorded: [], reportPath: 'r', report: behaviour.reportText ?? 'r', ...behaviour.document?.(prompt) }
     if (l === 'control:save-report' || l === 'control:handback-save') return stdout({ ok: true, committed: true })
     if (l === 'control:handback-comment') return stdout({ ok: true, url: 'https://github.com/x/pull/1' })
     if (l.startsWith('approve')) return behaviour.approve ? behaviour.approve(l) : APPROVED
