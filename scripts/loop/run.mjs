@@ -467,7 +467,9 @@ if (command === 'awake') {
   spawn('caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => process.exit(0))
   for (;;) {
     const run = readRun(slug)
-    if (!run || (run.pid && !alive(run.pid)) || Date.now() - Date.parse(run.heartbeat) > 2 * 60 * 60_000) process.exit(0)
+    // A heartbeat that can't be read gives NaN, which is never recent.
+    const heard = run && Date.now() - Date.parse(run.heartbeat) < 2 * 60 * 60_000
+    if (!heard || (run.pid && !alive(run.pid))) process.exit(0)
     await new Promise((done) => setTimeout(done, 3000))
   }
 }

@@ -283,6 +283,8 @@ setInterval(() => { try { process.kill(tied, 0) } catch { process.exit(0) } }, 1
   const ended = [
     ['nothing was heard from the run for 2 hours', { heartbeat: new Date(Date.now() - 121 * 60_000).toISOString() }],
     ['the session that started the run ended', { pid: spawnSync('true').pid }],
+    ['its record has no process and no heartbeat', { pid: undefined, heartbeat: undefined }],
+    ["its record's heartbeat can't be read", { pid: undefined, heartbeat: 'soon' }],
   ]
   for (const [why, change] of ended) it(`until ${why}, when it ended without finish`, async () => {
     const { r, start, lines } = awakeRepo()
