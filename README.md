@@ -165,7 +165,7 @@ To wait for the lock instead of exiting, pass a wait time: `takeHeavyLock('the e
 node scripts/loop/self-check.mjs
 ```
 
-The self-check confirms every loop script parses, then runs the dry run (the real workflow with stub agents in place of Claude: 221 checks, no tokens spent) and the guard's tests. Run it before and after you change the loop.
+The self-check confirms every loop script parses, then runs the dry run (the real workflow with stub agents in place of Claude: 223 checks, no tokens spent) and the guard's tests. Run it before and after you change the loop.
 
 ## License
 
