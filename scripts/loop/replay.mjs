@@ -128,7 +128,7 @@ export async function replay({ journal, args = {}, workflow, fill = 'stub' }) {
     if (/^control:(slots-|update)/.test(label)) return undefined
     return fill === 'none' ? { value: null } : undefined
   }
-  // A run recorded before start printed a hash of its settings gets one here.
+  // A run recorded before start printed a hash of its answer gets one here.
   const withHash = (value) => {
     try {
       return { stdout: JSON.stringify(hashed(JSON.parse(value.stdout))) }

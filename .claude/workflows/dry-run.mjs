@@ -16,7 +16,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { APPROVED, SETTINGS, START, built, finding, runLoop } from './dry-run-stubs.mjs'
+import { APPROVED, SETTINGS, START, built, finding, hashed, runLoop } from './dry-run-stubs.mjs'
 
 const task = (id, more = {}) => ({
   id,
@@ -1227,10 +1227,9 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   // A runner shortened the settings to JSON that still parsed, so a run went on
   // with no models, readiness or risk paths, and its prompts said "undefined".
   const { readiness, models, riskPaths, ...cut } = SETTINGS
-  const whole = createHash('sha256').update(JSON.stringify(SETTINGS)).digest('hex')
-  const short = { ...START, config: cut, configSha256: whole }
+  const short = { ...hashed(START), config: cut }
   const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
-  const once = await runLoop(args, { start: (n) => (n === 1 ? short : { ...START, configSha256: whole }) })
+  const once = await runLoop(args, { start: (n) => (n === 1 ? short : START) })
   check(
     'settings cut on the way are asked for again, and no prompt says undefined',
     !once.error &&
@@ -1240,10 +1239,31 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   )
   const stops = async (start) => {
     const r = await runLoop(args, { start: () => start })
-    return r.error && /settings/i.test(r.error.message) && !r.calls.some((c) => !/^control:(start|finish)$/.test(c)) ? r : null
+    return r.error && /did not arrive whole/.test(r.error.message) && !r.calls.some((c) => !/^control:(start|finish)$/.test(c)) ? r : null
   }
   check('settings cut twice stop the run before any agent, with the reason', Boolean(await stops(short)))
-  check('settings with no hash stop the run too', Boolean(await stops({ ...START, configSha256: null })))
+  check('settings with no hash stop the run too', Boolean(await stops({ ...START, answerSha256: null })))
+  // Everything else the loop reads from the answer is held to the same.
+  const full = hashed({
+    ...START,
+    done: ['z'],
+    openFollowUps: [{ file: 'lib/x.ts', change: 'c', from: 'z' }],
+    pendingTasks: [task('follow-1', { followUp: true })],
+    pendingTaskIds: ['follow-1'],
+    unfinishedTaskIds: ['y'],
+    graph: true,
+    gates: { access: { sha: 'abc1234', pass: false, findings: ['f'] } },
+    lessons: ['- one', '- two'],
+    openProposals: [{ id: 'p1', kind: 'setting', target: 't', problem: 'p' }],
+    warnings: ['w'],
+  })
+  const uncaught = []
+  for (const key of Object.keys(full).filter((k) => !['ok', 'answerSha256'].includes(k))) {
+    const { [key]: value, ...without } = full
+    for (const part of [without, ...(Array.isArray(value) ? [{ ...full, [key]: value.slice(1) }] : [])]) if (!(await stops(part))) uncaught.push(key)
+  }
+  if (uncaught.length) console.info(`      a cut was missed in: ${[...new Set(uncaught)].join(', ')}`)
+  check('a cut anywhere in the answer, not only in the settings, stops the run', !uncaught.length)
 }
 
 {

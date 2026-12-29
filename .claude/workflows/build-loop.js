@@ -298,20 +298,22 @@ const startRun = () =>
     `node scripts/loop/run.mjs start --slug ${SLUG} --run ${RUN_ID} --planned ${quote(planned)}${A.maxParallel ? ` --max ${Math.max(1, Math.floor(Number(A.maxParallel)) || 1)}` : ''}`,
     'start',
   )
-// The settings come back through an agent. One shortened them to JSON that
-// still parsed, and the run went on without its models, readiness standard and
-// risk paths. run.mjs prints a sha256 of them, worked out again here.
-const settingsWhole = (p) => Boolean(p.config && p.configSha256) && sha256(JSON.stringify(p.config)) === p.configSha256
+// The answer comes back through an agent. One shortened it to JSON that still
+// parsed, and the run went on without its models, readiness standard, risk
+// paths and lessons. run.mjs prints a sha256 of the whole answer, worked out
+// again here, so a cut in the settings, the finished tasks or anything else
+// the loop reads from it shows up.
+const arrivedWhole = ({ answerSha256, ...answer }) => Boolean(answer.config && answerSha256) && sha256(JSON.stringify(answer)) === answerSha256
 let pre = await startRun()
-if (pre.ok && !settingsWhole(pre)) {
-  log('The settings were changed on their way from run.mjs start. Asking once more.')
+if (pre.ok && !arrivedWhole(pre)) {
+  log('The settings and earlier state were changed on their way from run.mjs start. Asking once more.')
   pre = await startRun()
 }
 if (!pre.ok) throw new Error(pre.reason || 'The preflight failed.')
-if (!settingsWhole(pre)) {
+if (!arrivedWhole(pre)) {
   await control(`node scripts/loop/run.mjs finish --slug ${SLUG} --run ${RUN_ID}`, 'finish')
   throw new Error(
-    `The settings did not arrive whole: the runner agent returned ${pre.configSha256 ? "settings that don't match the sha256 run.mjs start printed" : 'no sha256 with them'}, twice. Nothing was built. Start the run again.`,
+    `The settings and earlier state did not arrive whole: the runner agent returned ${pre.answerSha256 ? "an answer that doesn't match the sha256 run.mjs start printed" : 'an answer with no sha256'}, twice. Nothing was built. Start the run again.`,
   )
 }
 CONFIG = { ...CONFIG, ...pre.config }

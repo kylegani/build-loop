@@ -207,14 +207,17 @@ describe('run.mjs start and earlier proposals', () => {
   })
 })
 
-describe('run.mjs start and the settings it prints', () => {
-  it('prints the sha256 of its settings, so the workflow can tell when they were cut on the way', () => {
+describe('run.mjs start and the answer it prints', () => {
+  it('prints the sha256 of its whole answer, so the workflow can tell when any of it was cut on the way', () => {
     const r = repo({ config: { owner: 'Zoë', checks: [{ name: 'unit', command: 'test {port}' }] } })
     r.git('checkout', '-q', '-b', 'loop/s')
     r.write('.loop/port', '4321')
     const { json } = startRun(r)
     assert.equal(json.config.checks[0].command, 'test 4321')
-    assert.equal(json.configSha256, sha256(JSON.stringify(json.config)))
+    const { answerSha256, ...answer } = json
+    for (const read of ['config', 'done', 'openFollowUps', 'pendingTasks', 'pendingTaskIds', 'unfinishedTaskIds', 'graph', 'gates', 'lessons', 'openProposals', 'warnings', 'estimate'])
+      assert.ok(read in answer, `start no longer prints ${read}`)
+    assert.equal(answerSha256, sha256(JSON.stringify(answer)))
   })
 })
 

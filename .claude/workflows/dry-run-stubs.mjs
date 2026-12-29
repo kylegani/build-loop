@@ -37,10 +37,10 @@ export const START = {
   lessons: [],
   estimate: { tokens: 1, overBudget: false },
 }
-/** A preflight answer with the hash run.mjs start prints beside the settings, unless it brings its own. */
+/** A preflight answer with the hash of all of it that run.mjs start prints, unless it brings its own. */
 export const hashed = (start) =>
-  start?.config && !('configSha256' in start)
-    ? { ...start, configSha256: createHash('sha256').update(JSON.stringify(start.config)).digest('hex') }
+  start?.config && !('answerSha256' in start)
+    ? { ...start, answerSha256: createHash('sha256').update(JSON.stringify(start)).digest('hex') }
     : start
 export const APPROVED = {
   outcome: 'merged',

@@ -19,7 +19,7 @@
 //             this slug finished, the newest lessons not marked done, and
 //             estimate the cost. Returns the open retro proposals, and a
 //             warning for each problem a proposal names that came back in
-//             another run, and a sha256 of the settings (configSha256), which
+//             another run, and a sha256 of all of this (answerSha256), which
 //             the workflow checks. Refuses a copy of the loop whose files differ
 //             from what install.mjs recorded, or are missing
 //             On macOS it also starts awake, below, unless keepAwake is false
@@ -423,12 +423,10 @@ if (command === 'start') {
     settings.screens = screensWithPort(settings.screens, port)
     settings.checks = (settings.checks ?? []).map((c) => ({ ...c, command: withPort(c.command, port) }))
   }
-  out({
+  const answer = {
     ok: true,
     port,
     config: settings,
-    // An agent relays this output, so the workflow checks the settings against it.
-    configSha256: sha256(JSON.stringify(settings)),
     done,
     openFollowUps: state.followUps ?? [],
     // Task bodies only while they are short: an agent relays this output word
@@ -449,7 +447,9 @@ if (command === 'start') {
     openProposals: openProposals(proposals),
     warnings: [...warnings, ...repeatWarnings(proposals)],
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
-  })
+  }
+  // An agent relays this output, so the workflow checks all of it against this.
+  out({ ...answer, answerSha256: sha256(JSON.stringify(answer)) })
 }
 
 if (command === 'awake') {
