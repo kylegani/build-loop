@@ -1,9 +1,9 @@
 // Tests for scripts/loop/run.mjs on a throwaway repository.
 //   node --test scripts/loop/run.test.mjs
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import { loopFileHash, MANIFEST } from './lib/loop-config.mjs'
@@ -228,11 +228,11 @@ setInterval(() => { try { process.kill(tied, 0) } catch { process.exit(0) } }, 1
   const awakeRepo = (config = {}) => {
     const r = repo({ config: { keepAwake: true, ...config } })
     const log = join(r.root, '.loop/caffeinate.log')
+    // .loop/bin comes first on every fixture's PATH.
     r.write('.loop/bin/caffeinate', FAKE.replace('LOG', log))
     chmodSync(join(r.root, '.loop/bin/caffeinate'), 0o755)
     r.git('checkout', '-q', '-b', 'loop/s')
-    const env = { ...r.env, PATH: `${join(r.root, '.loop/bin')}:${process.env.PATH}` }
-    return { r, start: () => r.run('run.mjs', ['start', '--slug', 's', '--run', 'r1'], { env }), lines: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []) }
+    return { r, start: () => r.run('run.mjs', ['start', '--slug', 's', '--run', 'r1']), lines: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []) }
   }
   const alive = (pid) => {
     try {
@@ -278,6 +278,84 @@ setInterval(() => { try { process.kill(tied, 0) } catch { process.exit(0) } }, 1
     assert.equal(start().json?.ok, true)
     await new Promise((done) => setTimeout(done, 1000))
     assert.deepEqual(lines(), [])
+  })
+})
+
+// finish once stopped every heavy or polling process of its session: the
+// lead's own test run, and work in other folders.
+describe('run.mjs finish', () => {
+  const started = []
+  after(() => started.forEach((child) => child.kill('SIGKILL')))
+  /**
+   * A repo with the worktree of run s and a process per row, each listed by
+   * the stand-in ps as this session's child (this test poses as Claude) and by
+   * the stand-in lsof in the folder given, when one is.
+   */
+  const finishBeside = (rows) => {
+    const r = repo()
+    r.git('worktree', 'add', '-q', '-b', 'loop/s', join(r.root, '.claude/worktrees/loop-s'))
+    symlinkSync(join(r.root, '.claude/worktrees/loop-s'), join(r.root, 'link'))
+    const children = rows.map(({ folder, shown, command }) => {
+      if (folder) mkdirSync(join(r.root, folder), { recursive: true })
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+      started.push(child)
+      return { child, folder, shown, command, ended: new Promise((done) => child.on('exit', (code, signal) => done(signal))) }
+    })
+    r.write('.loop/bin/ps.txt', [`${process.pid} 1 /usr/local/bin/claude`, ...children.map((c) => `${c.child.pid} ${process.pid} ${c.command}`)].join('\n'))
+    r.write('.loop/bin/lsof.txt', children.filter((c) => c.folder || c.shown !== undefined).map((c) => `p${c.child.pid}\nfcwd\nn${c.shown ?? join(r.root, c.folder)}`).join('\n'))
+    const finish = (script = '.claude/worktrees/loop-s/scripts/loop/run.mjs') => {
+      const { stdout, stderr } = r.sh('node', [join(r.root, script), 'finish', '--slug', 's', '--run', 'r1'], { cwd: join(r.root, '.claude/worktrees/loop-s') })
+      assert.ok(stdout, stderr)
+      return JSON.parse(stdout)
+    }
+    /** Which rows were stopped. A signal already sent arrives well inside a second. */
+    const stopped = () =>
+      Promise.all(children.map((c) => Promise.race([c.ended, new Promise((done) => setTimeout(done, 1000, null))]))).then((all) => all.map((signal) => signal === 'SIGTERM'))
+    return { r, children, finish, stopped }
+  }
+  const heavy = 'node scripts/loop/shoot.mjs --routes /'
+  const polling = 'sh -c until curl -s localhost; do sleep 1; done'
+
+  it("sees none of this machine's processes in a test, unless the test lists them", () => {
+    const r = repo()
+    for (const name of ['ps', 'lsof']) assert.deepEqual(r.sh(name, ['-p', String(process.pid)]), { status: 0, stdout: '', stderr: '' })
+  })
+
+  it("stops what the run's agents left in its worktree, also when it is named through a link", async () => {
+    const { r, children, finish, stopped } = finishBeside([
+      { folder: '.claude/worktrees/loop-s/app', command: heavy },
+      { folder: 'link', command: polling },
+      { folder: '.claude/worktrees/loop-s', command: 'node something-light.mjs' },
+    ])
+    const json = finish()
+    assert.deepEqual(await stopped(), [true, true, false])
+    assert.deepEqual([json.killed.length, json.leftRunning], [2, []])
+    const asked = readFileSync(join(r.root, '.loop/bin/lsof.asked'), 'utf8')
+    assert.ok(!asked.includes(String(children[2].child.pid)), 'it read the folder of a process it would not stop')
+  })
+
+  it('leaves the same commands alone in any other folder, whichever checkout it runs from', async () => {
+    const { finish, stopped } = finishBeside([
+      { folder: 'elsewhere', command: heavy },
+      { folder: '.claude/worktrees/loop-s2', command: heavy },
+      { folder: '.', command: polling },
+    ])
+    for (const script of [undefined, 'scripts/loop/run.mjs']) assert.deepEqual([finish(script).killed, await stopped()], [[], [false, false, false]])
+  })
+
+  it('leaves a process alone when its folder cannot be read, and names it', async () => {
+    const { r, children, finish, stopped } = finishBeside([
+      { command: heavy },
+      { folder: '.claude/worktrees/loop-s', command: heavy },
+      // finish runs in the worktree, where an empty or relative name would point.
+      { shown: '', command: heavy },
+      { shown: 'app (Permission denied)', command: heavy },
+    ])
+    mkdirSync(join(r.root, '.claude/worktrees/loop-s/app (Permission denied)'))
+    const json = finish()
+    assert.deepEqual(await stopped(), [false, true, false, false])
+    assert.equal(json.leftRunning?.length, 3)
+    assert.match(json.leftRunning[0], new RegExp(`^${children[0].child.pid} node scripts/loop/shoot\\.mjs.*folder`))
   })
 })
 

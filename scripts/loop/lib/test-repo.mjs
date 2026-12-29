@@ -8,7 +8,7 @@
 //   repo.git('status', '--porcelain')                              -> stdout, trimmed
 //   repo.write('b.txt', 'y'); repo.commit('add b')
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -67,6 +67,15 @@ export function makeRepo({ config = {}, files = {}, env = {} } = {}) {
   git('init', '-q', '-b', 'main')
   cpSync(SCRIPTS, join(root, 'scripts/loop'), { recursive: true })
   write('.gitignore', '.loop/\nnode_modules/\n')
+  // No test looks at this machine's processes: run.mjs finish stops some of
+  // those it finds, so ps and lsof print only what a test wrote for them in
+  // .loop/bin/ps.txt and lsof.txt, and nothing otherwise.
+  const standIns = join(root, '.loop/bin')
+  for (const name of ['ps', 'lsof']) {
+    write(`.loop/bin/${name}`, `#!/bin/sh\necho "$@" >> '${standIns}/${name}.asked'\ncat '${standIns}/${name}.txt' 2>/dev/null\nexit 0\n`)
+    chmodSync(join(standIns, name), 0o755)
+  }
+  runEnv.PATH = `${standIns}:${runEnv.PATH}`
   // A test's run keeps no Mac awake unless the test is about that.
   write('.claude/workflows/loop.config.json', JSON.stringify({ keepAwake: false, ...config }, null, 2))
   for (const [path, text] of Object.entries(files)) write(path, text)

@@ -57,12 +57,14 @@
 //   stop      --slug s | --all             ask one run's agents to wind down, or every
 //             [--reason "..."]             run's; without either, the only run there is
 //   finish    --slug s --run r [--flow f] [--dir d]
-//                                          kill what the run's agents left running,
+//                                          stop what the run's agents left running in its
+//                                          worktree (leftRunning names what may be theirs
+//                                          but whose folder can't be read),
 //                                          release locks, write the cost report
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { claimLock, releaseLock } from './lib/heavy-lock.mjs'
 import {
@@ -97,6 +99,7 @@ import {
   currentPlan,
   endRun,
   isStopped,
+  plainSlug,
   readRun,
   registerRun,
   stopRun,
@@ -632,8 +635,9 @@ if (command === 'finish') {
   const run = opt('run')
   const config = loopConfig()
   // Processes the run's agents left behind: heavy commands whose nearest
-  // Claude ancestor is this session's. A server the person started in their
-  // own terminal, or another session's, is never touched.
+  // Claude ancestor is this session's and that work inside this run's
+  // worktree. A server the person started in their own terminal, another
+  // session's, or the lead's own test run elsewhere is never touched.
   // A sandbox may refuse ps; the run still gives its place back below.
   let listing = ''
   try {
@@ -659,14 +663,36 @@ if (command === 'finish') {
   const ancestors = new Set()
   for (let r = byPid.get(process.pid), hops = 0; r && hops < 30; r = byPid.get(r.ppid), hops++)
     ancestors.add(r.pid)
+  const polling = (cmd) => /\b(until|while)\b.*\bdo\b.*\bsleep\b/.test(cmd)
+  const found = rows.filter((row) => !ancestors.has(row.pid) && (isHeavy(row.cmd, config) || polling(row.cmd)) && fromClaude(row))
+  const real = (path) => {
+    try {
+      return isAbsolute(path) ? realpathSync.native(path) : null
+    } catch {
+      return null
+    }
+  }
+  // The folder each of these works in, by pid, as lsof -F prints it: a line
+  // p<pid>, then n<path>.
+  const folders = new Map()
+  if (found.length) {
+    const listed = spawnSync('lsof', ['-a', '-d', 'cwd', '-Fn', '-p', found.map((row) => row.pid).join(',')], { encoding: 'utf8', timeout: 20_000 })
+    let pid = null
+    for (const line of (listed.stdout ?? '').split('\n'))
+      if (line[0] === 'p') pid = Number(line.slice(1))
+      else if (line[0] === 'n') folders.set(pid, real(line.slice(1)))
+  }
+  const worktree = plainSlug(slug) ? real(join(WORKTREES_DIR, `loop-${slug}`)) : null
   const killed = []
-  for (const row of rows) {
-    if (ancestors.has(row.pid)) continue
-    const polling = /\b(until|while)\b.*\bdo\b.*\bsleep\b/.test(row.cmd)
-    if ((isHeavy(row.cmd, config) || polling) && fromClaude(row)) {
+  const leftRunning = []
+  for (const row of found) {
+    const name = `${row.pid} ${row.cmd.slice(0, 80)}`
+    const folder = folders.get(row.pid)
+    if (!folder) leftRunning.push(`${name} (left running: its folder could not be read)`)
+    else if (worktree && (folder === worktree || folder.startsWith(worktree + sep))) {
       try {
         process.kill(row.pid, 'SIGTERM')
-        killed.push(`${row.pid} ${row.cmd.slice(0, 80)}`)
+        killed.push(name)
       } catch {
         // already gone
       }
@@ -707,7 +733,7 @@ if (command === 'finish') {
       const commit = existsSync(path) ? commitRunFile(path, slug, 'cost report') : {}
       if (commit.reason) cost = { ...cost, uncommitted: commit.reason }
     }
-  out({ ok: true, killed, cost })
+  out({ ok: true, killed, leftRunning, cost })
 }
 
 console.error(`Unknown command "${command}". See the comment at the top of scripts/loop/run.mjs.`)

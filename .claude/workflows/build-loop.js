@@ -2401,6 +2401,7 @@ Screens the run changed: ${uiTasks.map((t) => (t.routes || []).join(', ') || t.t
   // without this run's strikes against them.
   if (stopped && allTasks.length) result.taskGraph = allTasks.map(({ partials, windDowns, ...t }) => t)
   result.teardown = await control(`node scripts/loop/run.mjs finish --slug ${SLUG} --run ${RUN_ID} --flow ${FLOW}`, 'finish')
+  for (const p of result.teardown.leftRunning || []) log(`Teardown: ${p}`)
   result.stopped = stopped
 }
 
