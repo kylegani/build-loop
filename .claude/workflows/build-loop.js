@@ -304,16 +304,18 @@ const startRun = () =>
 // again here, so a cut in the settings, the finished tasks or anything else
 // the loop reads from it shows up.
 const arrivedWhole = ({ answerSha256, ...answer }) => Boolean(answer.config && answerSha256) && sha256(JSON.stringify(answer)) === answerSha256
+// 6 of 30 starts in Minerva's runs arrived cut (16 to 29 Dec 2026), and the
+// other 24 came back exactly as printed, so asking again is worth it.
 let pre = await startRun()
-if (pre.ok && !arrivedWhole(pre)) {
-  log('The settings and earlier state were changed on their way from run.mjs start. Asking once more.')
+for (let tries = 1; tries < 3 && pre.ok && !arrivedWhole(pre); tries++) {
+  log('The settings and earlier state were changed on their way from run.mjs start. Asking again.')
   pre = await startRun()
 }
 if (!pre.ok) throw new Error(pre.reason || 'The preflight failed.')
 if (!arrivedWhole(pre)) {
   await control(`node scripts/loop/run.mjs finish --slug ${SLUG} --run ${RUN_ID}`, 'finish')
   throw new Error(
-    `The settings and earlier state did not arrive whole: the runner agent returned ${pre.answerSha256 ? "an answer that doesn't match the sha256 run.mjs start printed" : 'an answer with no sha256'}, twice. Nothing was built. Start the run again.`,
+    `The settings and earlier state did not arrive whole: the runner agent returned ${pre.answerSha256 ? "an answer that doesn't match the sha256 run.mjs start printed" : 'an answer with no sha256'}, three times. Nothing was built. Start the run again.`,
   )
 }
 CONFIG = { ...CONFIG, ...pre.config }

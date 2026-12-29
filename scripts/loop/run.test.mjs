@@ -229,7 +229,9 @@ describe('run.mjs start and the answer it prints', () => {
     const r = repo({ config: { owner: 'Zoë', checks: [{ name: 'unit', command: 'test {port}' }] } })
     r.git('checkout', '-q', '-b', 'loop/s')
     r.write('.loop/port', '4321')
-    const { json } = startRun(r)
+    const { json, stdout } = startRun(r)
+    // Bash cuts output at 30,000 characters, and an agent copies all of this.
+    assert.equal(stdout.trim(), JSON.stringify(json), 'start pads its answer')
     assert.equal(json.config.checks[0].command, 'test 4321')
     const { answerSha256, ...answer } = json
     for (const read of ['config', 'done', 'openFollowUps', 'pendingTasks', 'pendingTaskIds', 'unfinishedTaskIds', 'graph', 'gates', 'lessons', 'openProposals', 'warnings', 'estimate'])

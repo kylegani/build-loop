@@ -1229,19 +1229,19 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   const { readiness, models, riskPaths, ...cut } = SETTINGS
   const short = { ...hashed(START), config: cut }
   const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
-  const once = await runLoop(args, { start: (n) => (n === 1 ? short : START) })
+  const again = await runLoop(args, { start: (n) => (n < 3 ? short : START) })
   check(
-    'settings cut on the way are asked for again, and no prompt says undefined',
-    !once.error &&
-      once.calls.filter((c) => c === 'control:start').length === 2 &&
+    'settings cut on the way are asked for again, up to three times in all, and no prompt says undefined',
+    !again.error &&
+      again.calls.filter((c) => c === 'control:start').length === 3 &&
       /billing|auth/.test(JSON.stringify(SETTINGS.riskPaths)) &&
-      Object.values(once.prompts).every((p) => !/\bundefined\b/.test(p)),
+      Object.values(again.prompts).every((p) => !/\bundefined\b/.test(p)),
   )
   const stops = async (start) => {
     const r = await runLoop(args, { start: () => start })
     return r.error && /did not arrive whole/.test(r.error.message) && !r.calls.some((c) => !/^control:(start|finish)$/.test(c)) ? r : null
   }
-  check('settings cut twice stop the run before any agent, with the reason', Boolean(await stops(short)))
+  check('settings cut three times stop the run before any agent, with the reason', Boolean(await stops(short)))
   check('settings with no hash stop the run too', Boolean(await stops({ ...START, answerSha256: null })))
   // Everything else the loop reads from the answer is held to the same.
   const full = hashed({

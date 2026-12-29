@@ -452,7 +452,9 @@ if (command === 'start') {
     estimate: { ...cost, overBudget: cost.tokens > config.budgetTokens },
   }
   // An agent relays this output, so the workflow checks all of it against this.
-  out({ ...answer, answerSha256: sha256(JSON.stringify(answer)) })
+  // On one line: Bash cuts output at 30,000 characters.
+  console.info(JSON.stringify({ ...answer, answerSha256: sha256(JSON.stringify(answer)) }))
+  process.exit(0)
 }
 
 if (command === 'awake') {
