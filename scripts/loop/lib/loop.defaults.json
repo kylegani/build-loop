@@ -114,6 +114,8 @@
 
   "ci": { "provider": "none", "workflowFile": null, "projectPattern": null, "planCommand": null },
   "ciWhy": "\"github\" pushes the branch, opens a pull request and reads its checks with the gh CLI. \"none\" skips the CI stage, and the tests gate runs tests.e2e itself. workflowFile and projectPattern let the loop notice a test suite a task added that CI never runs. When CI works out its test matrix with a script, the workflow file names only part of it: set planCommand to a command that prints the suites CI will run (a JSON array of names, or one per line), and the loop asks that instead.",
+  "outsideSandboxCommands": [],
+  "outsideSandboxCommandsWhy": "How the commands start that can't work inside Claude Code's sandbox, apart from the checks, which have a setting of their own (outsideSandbox): an end-to-end runner whose server writes outside the worktree, say. Every working agent is told to run these, and nothing else, with the sandbox off. Your permission settings still apply.",
   "tests": { "e2e": null, "unitRelated": null },
   "testsWhy": "The commands that run end-to-end tests, and unit tests related to changed files ({files}).",
 

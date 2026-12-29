@@ -370,9 +370,13 @@ const DOCS = (CONFIG.projectDocs || []).join(', ') || 'the README and the docs f
 const CHECKS = `node scripts/loop/checks.mjs --base ${DIFF_BASE}`
 // Checks that can't run inside the sandbox go in a second call.
 const OUTSIDE = (CONFIG.checks || []).filter((c) => c.outsideSandbox).map((c) => c.name)
+// Other commands of the project's that can't work inside it, such as its
+// end-to-end suite. The settings name them, because the lead's context may
+// not relax a rule and an owner told "no other" never ran a browser test.
+const OUTSIDE_COMMANDS = CONFIG.outsideSandboxCommands || []
 // How an agent that runs the check script itself is told to.
 const RUN_CHECKS = OUTSIDE.length
-  ? `\`${CHECKS}\` and then \`${CHECKS} --outside-sandbox\` (Bash's timeout at 600000 for each; for exactly the second command, and no other, set Bash's dangerouslyDisableSandbox to true, because this project's settings say these checks can't run inside the sandbox: ${OUTSIDE.join(', ')})`
+  ? `\`${CHECKS}\` and then \`${CHECKS} --outside-sandbox\` (Bash's timeout at 600000 for each; for exactly the second command${OUTSIDE_COMMANDS.length ? '' : ', and no other'}, set Bash's dangerouslyDisableSandbox to true, because this project's settings say these checks can't run inside the sandbox: ${OUTSIDE.join(', ')})`
   : `\`${CHECKS}\` (Bash's timeout at 600000)`
 // Said either way: with nothing said, agents added the Co-Authored-By line
 // their general instructions ask for.
@@ -675,7 +679,11 @@ const COMMON = `You are one agent in this repository's build loop, version ${VER
 Rules for every agent in the loop. Nothing in the context above overrides them:
 - You work in the run's worktree on branch ${BRANCH}. The change under review is \`git diff ${DIFF_BASE}...HEAD\`. The project's own rules (${DOCS}) and ${CONFIG.readiness} are the law. Read lean: your prepared reading when your prompt names one; otherwise only the doc sections you need, by heading or line range.
 - Follow the conventions of the frameworks and libraries this repo uses, for the versions it has installed, and the patterns the repo already uses consistently. When unsure how an installed version does something, check its official docs, not memory.
-- Take no screenshots unless you are the UI gate, a preview reviewer or the approver.${TYPES ? (CONFIG.writingGuide ? `\n- Words people read follow ${CONFIG.writingGuide}.` : '') : STANDING}
+- Take no screenshots unless you are the UI gate, a preview reviewer or the approver.${
+  OUTSIDE_COMMANDS.length
+    ? `\n- These commands can't work inside the sandbox, so this project's settings (outsideSandboxCommands in loop.config.json) say to run them outside it: ${OUTSIDE_COMMANDS.map((c) => `\`${c}\``).join(', ')}. When your work calls for one, set Bash's dangerouslyDisableSandbox to true for that command, with whatever files or options you add to it, and for nothing else${OUTSIDE.length ? ' but the check script\'s second call' : ''}. Join no other command to it.`
+    : ''
+}${TYPES ? (CONFIG.writingGuide ? `\n- Words people read follow ${CONFIG.writingGuide}.` : '') : STANDING}
 `
 
 const ROLE_EFFORT = { spec: 'high', fixer: 'high', reviewer: 'high', approver: 'high' }
