@@ -109,7 +109,7 @@ export function stubs(behaviour = {}) {
     }
     // behaviour.update: what taking in the base branch answers, by label.
     if (/^control:update/.test(l)) return stdout(behaviour.update?.(l, state) ?? { ok: true, updated: false })
-    if (l === 'control:commit-research') return stdout({ ok: true, committed: true })
+    if (l === 'control:commit-records') return stdout({ ok: true, committed: true })
     if (l === 'control:finish') return stdout({ ok: true, killed: [] })
     if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
     // behaviour.outside: what the checks run outside the sandbox answer.

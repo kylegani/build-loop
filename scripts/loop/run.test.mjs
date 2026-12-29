@@ -82,22 +82,39 @@ describe('run.mjs state, gate records', () => {
   })
 })
 
-describe('run.mjs research', () => {
-  it("commits the run's research files and nothing else", () => {
+describe('run.mjs commit', () => {
+  it("commits the run's spec, task graph and research, and nothing else", () => {
     const r = repo()
+    r.write('docs/build-loop/runs/s/spec.md', 'spec')
+    r.write('docs/build-loop/runs/s/tasks.json', '[]')
+    r.write('docs/build-loop/runs/other/spec.md', "another run's")
     r.write('docs/build-loop/research/s/a.md', 'decision')
     r.write('docs/build-loop/research/other/b.md', "another run's")
     r.write('notes.txt', 'work in progress')
-    const result = r.run('run.mjs', ['research', '--slug', 's'])
+    r.write('staged.txt', 'staged by someone')
+    r.git('add', 'staged.txt')
+    const result = r.run('run.mjs', ['commit', '--slug', 's'])
     assert.deepEqual([result.json?.ok, result.json?.committed], [true, true], result.stdout + result.stderr)
-    assert.equal(r.git('show', '--name-only', '--format=', 'HEAD'), 'docs/build-loop/research/s/a.md')
-    assert.match(r.git('status', '--porcelain', '-uall'), /other\/b\.md[\s\S]*notes\.txt/)
+    assert.equal(r.git('show', '--name-only', '--format=', 'HEAD').split('\n').join(' '), 'docs/build-loop/research/s/a.md docs/build-loop/runs/s/spec.md docs/build-loop/runs/s/tasks.json')
+    assert.deepEqual(r.git('status', '--porcelain', '-uall').split('\n').map((l) => l.trim().split(/\s+/)[1]).sort(), [
+      'docs/build-loop/research/other/b.md',
+      'docs/build-loop/runs/other/spec.md',
+      'notes.txt',
+      'staged.txt',
+    ])
+  })
+
+  it('commits a spec that came with no research', () => {
+    const r = repo()
+    r.write('docs/build-loop/runs/s/spec.md', 'spec')
+    assert.equal(r.run('run.mjs', ['commit', '--slug', 's']).json?.committed, true)
+    assert.equal(r.git('status', '--porcelain'), '')
   })
 
   it('answers ok with nothing to commit, and refuses a slug that leaves the folder', () => {
     const r = repo()
-    assert.deepEqual([r.run('run.mjs', ['research', '--slug', 's']).json?.committed], [false])
-    assert.equal(r.run('run.mjs', ['research', '--slug', '..']).json?.ok, false)
+    assert.deepEqual([r.run('run.mjs', ['commit', '--slug', 's']).json?.committed], [false])
+    assert.equal(r.run('run.mjs', ['commit', '--slug', '..']).json?.ok, false)
   })
 })
 

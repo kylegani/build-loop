@@ -1353,16 +1353,25 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   // the dirty worktree, and 121 changed files reached the owner with no gate run.
   const research = [{ kind: 'convention', question: 'q' }]
   const update = (l, state) =>
-    state.calls.includes('control:commit-research') ? { ok: true, updated: false } : { ok: false, stage: 'dirty', reason: 'The worktree has uncommitted changes' }
+    state.calls.includes('control:commit-records') ? { ok: true, updated: false } : { ok: false, stage: 'dirty', reason: 'The worktree has uncommitted changes' }
   const r = await runLoop({ goal: 'g', stages: ['research', ...VERIFY], tasks: [task('a', { research })] }, { update })
   check(
     'research is committed after its phase, so taking in the base branch never meets a dirty worktree',
-    /run\.mjs research --slug change$/.test(r.prompts['control:commit-research'] || '') &&
-      r.calls.indexOf('control:commit-research') < r.calls.indexOf('build:a') &&
+    /run\.mjs commit --slug change$/.test(r.prompts['control:commit-records'] || '') &&
+      r.calls.indexOf('control:commit-records') < r.calls.indexOf('build:a') &&
       r.calls.some((c) => c.startsWith('gate:')),
   )
   const none = await runLoop({ goal: 'g', stages: ['research', 'build'], tasks: [task('a')] })
-  check('and nothing is committed when no task had a question', !none.calls.includes('control:commit-research'))
+  check('and nothing is committed when no task had a question', !none.calls.includes('control:commit-records'))
+  // In the owner flow no integrator commits everything, so the spec's own files did the same.
+  const spec = () => ({ specPath: 's', decisions: [], tasks: [task('a', { readiness: 'x'.repeat(50) })] })
+  const owner = await runLoop({ goal: 'g', flow: 'owner', stages: ['spec', ...VERIFY] }, { spec, update })
+  check(
+    'the spec and its task graph are committed before the owners start, with research or without',
+    owner.calls.includes('control:commit-records') &&
+      owner.calls.indexOf('control:commit-records') < owner.calls.indexOf('own:a') &&
+      owner.calls.some((c) => c.startsWith('gate:')),
+  )
 }
 {
   // run.mjs refused a state payload the runner had changed. The loop logged a

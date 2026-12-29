@@ -1070,6 +1070,7 @@ try {
   // One researcher per task, for at most two questions. One researcher per
   // question meant 14 researchers in Minerva's first feature, each re-reading
   // the same task.
+  let wrote = has('audit') || (has('spec') && !A.tasks)
   if (has('research')) {
     const needs = tasks.filter((t) => (t.research || []).length && !DONE_BEFORE.has(t.id) && !(t.researchDocs || []).filter(Boolean).length)
     for (const t of needs)
@@ -1111,11 +1112,15 @@ try {
           return res
         })
       })
-      // Left uncommitted, these kept the base branch from being taken in, and
-      // with it every check and gate.
-      const kept = await control(`node scripts/loop/run.mjs research --slug ${SLUG}`, 'commit-research', 'Research')
-      if (!kept.ok) log(`The research files were not committed: ${kept.reason || 'no reason given'}`)
+      wrote = true
     }
+  }
+
+  // The spec, the task graph and the research. Left uncommitted, they kept the
+  // base branch from being taken in, and with it every check and gate.
+  if (wrote) {
+    const kept = await control(`node scripts/loop/run.mjs commit --slug ${SLUG}`, 'commit-records', 'Research')
+    if (!kept.ok) log(`The spec and research files were not committed: ${kept.reason || 'no reason given'}`)
   }
 
   // A run that stops before the build hands back the whole task graph, with

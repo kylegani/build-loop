@@ -52,7 +52,9 @@
 //                                          refuses any that isn't typed
 //   proposals --close p1,p2 --by <ref>     close proposals a check now covers, and mark
 //             [--commit]                   the lessons they name done
-//   research  --slug s                     commit the run's research files, and only those
+//   commit    --slug s                     commit the run's own folders and only those: its
+//                                          spec and task graph (runs/<slug>) and its
+//                                          research (research/<slug>)
 //   usage     [--slug s]                   what the run has read so far
 //   stop      --slug s | --all             ask one run's agents to wind down, or every
 //             [--reason "..."]             run's; without either, the only run there is
@@ -190,18 +192,19 @@ const git = (args, cwd = ROOT) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 /**
- * Commits one file or folder of the run's alone, whatever else is changed or
+ * Commits one file of the run's, or a list of its folders, alone, whatever else is changed or
  * staged. Returns { committed } or { reason } when git refused.
  */
 function commitRunFile(path, slug, name, plain = `Save the ${slug} run's ${name}`) {
+  const paths = [path].flat()
   const { commitStyle, commitTrailer } = loopConfig()
   const subject = commitStyle === 'conventional' ? `chore(loop): ${plain[0].toLowerCase()}${plain.slice(1)}` : plain
   const message = `${subject}${commitTrailer ? `\n\n${commitTrailer}` : ''}`
   const step = (args) => spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' })
-  const added = step(['add', '--', path])
+  const added = step(['add', '--', ...paths])
   if (added.status !== 0) return { reason: `git add failed: ${added.stderr.slice(0, 300)}` }
-  if (!step(['diff', '--cached', '--name-only', '--', path]).stdout.trim()) return { committed: false }
-  const done = step(['commit', '-q', '-m', message, '--', path])
+  if (!step(['diff', '--cached', '--name-only', '--', ...paths]).stdout.trim()) return { committed: false }
+  const done = step(['commit', '-q', '-m', message, '--', ...paths])
   if (done.status !== 0) return { reason: `git commit failed: ${`${done.stdout}${done.stderr}`.slice(0, 300)}` }
   return { committed: true }
 }
@@ -577,16 +580,17 @@ if (command === 'proposals') {
   out({ ok: true, closed: ids, lessonsMarked: marked })
 }
 
-if (command === 'research') {
-  // Nobody else commits these, and ship.mjs update refuses a worktree that
-  // isn't clean, so one research file once kept every gate from running.
+if (command === 'commit') {
+  // Nobody else commits these in the owner flow, and ship.mjs update refuses a
+  // worktree that isn't clean, so one research file once kept every gate from
+  // running.
   const slug = opt('slug')
   if (!slug || !/^\w[\w.-]*$/.test(slug))
     out({ ok: false, reason: 'Pass --slug with letters, digits, dots, dashes or underscores only.' })
-  const path = join(LOOP_DOCS, 'research', slug)
-  const commit = existsSync(path) ? commitRunFile(path, slug, 'research') : { committed: false }
-  if (commit.reason) out({ ok: false, reason: `The research was not committed: ${commit.reason}` })
-  out({ ok: true, path: relative(ROOT, path), committed: commit.committed })
+  const paths = [join(RUNS_DIR, slug), join(LOOP_DOCS, 'research', slug)].filter((path) => existsSync(path))
+  const commit = paths.length ? commitRunFile(paths, slug, 'spec and research') : { committed: false }
+  if (commit.reason) out({ ok: false, reason: `The run's files were not committed: ${commit.reason}` })
+  out({ ok: true, paths: paths.map((path) => relative(ROOT, path)), committed: commit.committed })
 }
 
 if (command === 'save') {
