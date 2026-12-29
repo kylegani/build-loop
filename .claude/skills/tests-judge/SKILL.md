@@ -5,7 +5,7 @@ description: Judge test results for the build loop (the check script, CI's jobs,
 
 # Tests gate
 
-The machine checks run as scripts, not by you: `node scripts/loop/checks.mjs` (the project's own checks, copied from CI) and CI on the pull request. When CI is off (`ci.provider: "none"` in `.claude/workflows/loop.config.json`), run `tests.e2e` yourself for the suites the run touched, under the machine's lock. Your job is to read the results and judge them.
+The machine checks run as scripts, not by you: `node scripts/loop/checks.mjs` (the project's own checks, copied from CI; the ones marked `outsideSandbox` in a second call with `--outside-sandbox`) and CI on the pull request. When CI is off (`ci.provider: "none"` in `.claude/workflows/loop.config.json`), run `tests.e2e` yourself for the suites the run touched, under the machine's lock. Your job is to read the results and judge them.
 
 ## When a check or a test fails
 

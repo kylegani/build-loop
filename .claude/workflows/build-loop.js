@@ -69,7 +69,7 @@ export const meta = {
 // Acceptance statements are tagged [unit], [e2e], [ui], [deployed] or
 // [script] for the check that proves them.
 // ---------------------------------------------------------------------------
-const VERSION = '2.2'
+const VERSION = '2.3'
 const A = args || {}
 if (!A.goal) throw new Error('build-loop needs args.goal')
 const SLUG = A.slug || 'change'
@@ -432,7 +432,7 @@ const TASK = {
     routes: {
       type: 'array',
       items: { type: 'string' },
-      description: `Screens that show this task, as "/path as role" (roles: ${Object.keys((CONFIG.screens && CONFIG.screens.roles) || {}).join(', ') || 'none set'})`,
+      description: `Screens that show this task, as "/path as role", or "/path as role ends at /other" for one that redirects on purpose (roles: ${Object.keys((CONFIG.screens && CONFIG.screens.roles) || {}).join(', ') || 'none set'})`,
     },
     projects: { type: 'array', items: { type: 'string' }, description: 'Test suites or projects whose tests this task adds or changes' },
     readiness: {

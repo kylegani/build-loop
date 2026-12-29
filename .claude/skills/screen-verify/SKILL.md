@@ -11,9 +11,11 @@ description: Screenshot screens at a desktop and a phone width in every theme an
 node scripts/loop/shoot.mjs --routes "/settings as admin,/ as anonymous"
 ```
 
-Roles are the keys of `screens.roles` in `.claude/workflows/loop.config.json`. The script shoots each screen at every width and theme the settings name. It uses the server at `screens.baseUrl` when one answers, and otherwise starts `screens.start` and stops it after. It takes the machine's heavy lock, so it waits rather than starting beside an e2e run; don't work around it.
+Roles are the keys of `screens.roles` in `.claude/workflows/loop.config.json`. The script shoots each screen at every width and theme the settings name. It uses the server at `screens.baseUrl` when one answers, and otherwise starts `screens.start` and stops it after. When the settings have `screens.signIn`, it runs that first, so the saved sessions work. It takes the machine's heavy lock, so it waits rather than starting beside an e2e run; don't work around it.
 
 It prints the PNG paths and its problems: a page that answers with an error status, logs a browser error or scrolls sideways. Each problem is a finding.
+
+A shot by a signed-in role has to end at the route you asked for. When one lands elsewhere, such as the sign-in page, the script answers `ok: false`, names the route and leaves the shot out: you have not seen that screen, so never judge it from another one. For a route that redirects on purpose, say where it ends: `--routes "/settings/old as admin ends at /settings"`.
 
 A screenshot shows the first screenful. When what you need to judge sits lower, pass `--scroll-to "<text>"` to scroll the first element showing that text into view before each shot; a screen without it is reported as a problem. If nothing on the screen names what you need, say so rather than guessing.
 

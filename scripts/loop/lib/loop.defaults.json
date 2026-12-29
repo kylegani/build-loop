@@ -118,7 +118,7 @@
   "testsWhy": "The commands that run end-to-end tests, and unit tests related to changed files ({files}).",
 
   "screens": null,
-  "screensWhy": "How to take screenshots, or null for a project with no screens: { baseUrl, start, roles: { name: storageStatePath | null }, widths, themes, themeCookie, command }. With no `command`, scripts/loop/shoot.mjs drives the repo's own Playwright install.",
+  "screensWhy": "How to take screenshots, or null for a project with no screens: { baseUrl, start, signIn, roles: { name: storageStatePath | null }, widths, themes, themeCookie, limitMinutes, command }. With no `command`, scripts/loop/shoot.mjs drives the repo's own Playwright install. `signIn` is a command that saves the roles' sessions, run once the server answers and before the shots: set it when `start` empties the test database, because the sessions saved earlier end with it. `limitMinutes` (20 when unset) stops a shoot that runs on.",
   "design": { "docs": [], "exemplars": null, "referenceTools": [], "critiqueSkill": null },
   "designWhy": "The project's design docs, where its best screens are listed, the design-reference tools this machine has (MCP tool names, found by setup), and a design critique skill if one is installed. Without reference tools, design research uses web search and the project's own screens.",
 
