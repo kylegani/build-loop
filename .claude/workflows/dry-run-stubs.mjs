@@ -94,6 +94,9 @@ export function stubs(behaviour = {}) {
     }
     if (l.startsWith('control:state')) {
       if (behaviour.stateThrows) throw new Error('subagent completed without calling StructuredOutput')
+      // behaviour.stateRefused: whether run.mjs refuses this save's payload, by label and how often it was asked.
+      if (behaviour.stateRefused?.(l, state.calls.filter((c) => c === l).length))
+        return stdout({ ok: false, reason: `.loop/x.json doesn't match --sha256 abc, so it was changed on the way. Nothing was saved; write the payload again.` })
       return stdout({ ok: true, stopped: Boolean(behaviour.stopAfterFirstWave), context: behaviour.spent ?? 0 })
     }
     // behaviour.slots answers the nth question about how many agents may run;
@@ -105,7 +108,8 @@ export function stubs(behaviour = {}) {
       return stdout({ ok: true, stopped: false, level: 'grow', reason: 'r', slots: 99, ...(typeof answer === 'number' ? { slots: answer } : answer) })
     }
     // behaviour.update: what taking in the base branch answers, by label.
-    if (/^control:update/.test(l)) return stdout(behaviour.update?.(l) ?? { ok: true, updated: false })
+    if (/^control:update/.test(l)) return stdout(behaviour.update?.(l, state) ?? { ok: true, updated: false })
+    if (l === 'control:commit-research') return stdout({ ok: true, committed: true })
     if (l === 'control:finish') return stdout({ ok: true, killed: [] })
     if (l === 'control:usage') return stdout({ context: behaviour.spent ?? 0 })
     // behaviour.outside: what the checks run outside the sandbox answer.

@@ -48,6 +48,7 @@
 //                                          refuses any that isn't typed
 //   proposals --close p1,p2 --by <ref>     close proposals a check now covers, and mark
 //             [--commit]                   the lessons they name done
+//   research  --slug s                     commit the run's research files, and only those
 //   usage     [--slug s]                   what the run has read so far
 //   stop      --slug s | --all             ask one run's agents to wind down, or every
 //             [--reason "..."]             run's; without either, the only run there is
@@ -180,7 +181,7 @@ const git = (args, cwd = ROOT) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
 /**
- * Commits one file of the run folder alone, whatever else is changed or
+ * Commits one file or folder of the run's alone, whatever else is changed or
  * staged. Returns { committed } or { reason } when git refused.
  */
 function commitRunFile(path, slug, name, plain = `Save the ${slug} run's ${name}`) {
@@ -546,6 +547,18 @@ if (command === 'proposals') {
       if (commit.reason) out({ ok: false, reason: `${name} was written but not committed: ${commit.reason}` })
     }
   out({ ok: true, closed: ids, lessonsMarked: marked })
+}
+
+if (command === 'research') {
+  // Nobody else commits these, and ship.mjs update refuses a worktree that
+  // isn't clean, so one research file once kept every gate from running.
+  const slug = opt('slug')
+  if (!slug || !/^\w[\w.-]*$/.test(slug))
+    out({ ok: false, reason: 'Pass --slug with letters, digits, dots, dashes or underscores only.' })
+  const path = join(LOOP_DOCS, 'research', slug)
+  const commit = existsSync(path) ? commitRunFile(path, slug, 'research') : { committed: false }
+  if (commit.reason) out({ ok: false, reason: `The research was not committed: ${commit.reason}` })
+  out({ ok: true, path: relative(ROOT, path), committed: commit.committed })
 }
 
 if (command === 'save') {

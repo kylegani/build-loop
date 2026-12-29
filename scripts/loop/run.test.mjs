@@ -81,6 +81,25 @@ describe('run.mjs state, gate records', () => {
   })
 })
 
+describe('run.mjs research', () => {
+  it("commits the run's research files and nothing else", () => {
+    const r = repo()
+    r.write('docs/build-loop/research/s/a.md', 'decision')
+    r.write('docs/build-loop/research/other/b.md', "another run's")
+    r.write('notes.txt', 'work in progress')
+    const result = r.run('run.mjs', ['research', '--slug', 's'])
+    assert.deepEqual([result.json?.ok, result.json?.committed], [true, true], result.stdout + result.stderr)
+    assert.equal(r.git('show', '--name-only', '--format=', 'HEAD'), 'docs/build-loop/research/s/a.md')
+    assert.match(r.git('status', '--porcelain', '-uall'), /other\/b\.md[\s\S]*notes\.txt/)
+  })
+
+  it('answers ok with nothing to commit, and refuses a slug that leaves the folder', () => {
+    const r = repo()
+    assert.deepEqual([r.run('run.mjs', ['research', '--slug', 's']).json?.committed], [false])
+    assert.equal(r.run('run.mjs', ['research', '--slug', '..']).json?.ok, false)
+  })
+})
+
 describe('run.mjs save', () => {
   it('refuses a payload whose sha256 differs', () => {
     const r = repo()

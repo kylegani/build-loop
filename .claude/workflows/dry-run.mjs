@@ -1327,6 +1327,40 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   )
 }
 
+// --- The final checks are never skipped quietly ----------------------------------------
+{
+  // The researcher's file was committed by nobody, the base branch then refused
+  // the dirty worktree, and 121 changed files reached the owner with no gate run.
+  const research = [{ kind: 'convention', question: 'q' }]
+  const update = (l, state) =>
+    state.calls.includes('control:commit-research') ? { ok: true, updated: false } : { ok: false, stage: 'dirty', reason: 'The worktree has uncommitted changes' }
+  const r = await runLoop({ goal: 'g', stages: ['research', ...VERIFY], tasks: [task('a', { research })] }, { update })
+  check(
+    'research is committed after its phase, so taking in the base branch never meets a dirty worktree',
+    /run\.mjs research --slug change$/.test(r.prompts['control:commit-research'] || '') &&
+      r.calls.indexOf('control:commit-research') < r.calls.indexOf('build:a') &&
+      r.calls.some((c) => c.startsWith('gate:')),
+  )
+  const none = await runLoop({ goal: 'g', stages: ['research', 'build'], tasks: [task('a')] })
+  check('and nothing is committed when no task had a question', !none.calls.includes('control:commit-research'))
+}
+{
+  // run.mjs refused a state payload the runner had changed. The loop logged a
+  // line and went on, so the next run would have built finished work again.
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const risk = { risk: ['money: src/billing/x.ts'] }
+  const once = await runLoop(args, { ...risk, stateRefused: (l, n) => l === 'control:state-1' && n === 1 })
+  check(
+    'a payload changed on the way is written again',
+    once.calls.filter((c) => c === 'control:state-1').length === 2 && Boolean(handback(once)) && !/was not saved/.test(handback(once)),
+  )
+  const never = await runLoop(args, { ...risk, stateRefused: (l) => l === 'control:state-1' })
+  check(
+    'and when it still fails, the hand-back and the report say the state was not saved',
+    /The run state was not saved \(state-1\)/.test(handback(never)) && /The run state was not saved \(state-1\)/.test(never.prompts.document),
+  )
+}
+
 // --- Quoting -------------------------------------------------------------------------
 {
   // Task ids, sections, file names and research paths come from agents and went

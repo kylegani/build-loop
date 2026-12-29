@@ -166,6 +166,9 @@ const control = async (cmd, label, phaseName, tries = 2, payload = null, options
         : r.stdout
           ? firstJson(r.stdout)
           : undefined
+  // A payload the script refused because it was changed on the way is written again.
+  if (payload && tries > 1 && parsed && parsed.ok === false && /doesn't match --sha256/.test(parsed.reason || ''))
+    return control(cmd, label, phaseName, tries - 1, payload, options)
   if (parsed && typeof parsed === 'object') return parsed
   if (tries > 1) return control(cmd, label, phaseName, tries - 1, payload, options)
   return {
@@ -271,9 +274,18 @@ const saveState = async (update, label, phaseName) => {
     path,
     json: JSON.stringify(update),
   })
-  if (!r.ok) log(`The run state was not saved (${label}): ${r.reason || 'no reason given'}`)
+  // A later save of the same part makes up for one that failed.
+  const part = label === 'state-verify' ? 'gates' : 'tasks'
+  delete notSaved[part]
+  if (!r.ok) {
+    notSaved[part] = `The run state was not saved (${label}): ${r.reason || 'no reason given'}`
+    log(notSaved[part])
+  }
   return r
 }
+// What the state file is missing, for the report and the hand-back: the next
+// run of this slug would build finished work again.
+const notSaved = {}
 
 phase('Preflight')
 // A rough plan for the cost estimate, before the settings are read.
@@ -1035,6 +1047,10 @@ try {
           return res
         })
       })
+      // Left uncommitted, these kept the base branch from being taken in, and
+      // with it every check and gate.
+      const kept = await control(`node scripts/loop/run.mjs research --slug ${SLUG}`, 'commit-research', 'Research')
+      if (!kept.ok) log(`The research files were not committed: ${kept.reason || 'no reason given'}`)
     }
   }
 
@@ -2030,7 +2046,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
     phase('Document')
     result.report = await run(
       'integrator',
-      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory. If you run the check script yourself, run ${RUN_CHECKS}.\nChecks: ${checksText(result.checks)}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}\nMinor findings (for ${OWNER}; no fixer was sent): ${result.minor.join('; ') || 'none'}`,
+      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory. If you run the check script yourself, run ${RUN_CHECKS}.\nChecks: ${checksText(result.checks)}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}${Object.values(notSaved).map((n) => `\n${n}`).join('')}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}\nMinor findings (for ${OWNER}; no fixer was sent): ${result.minor.join('; ') || 'none'}`,
       { label: 'document', phase: 'Document', schema: DOC },
     )
     // The categories run's report was refused when the agent wrote it, and the
@@ -2115,6 +2131,9 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
         '## What was tested',
         ...(tested.length ? tested.map((t) => `- ${t}`) : ['- Nothing ran.']),
         ...(notTested.length ? ['', '## What was not tested', ...notTested.map((t) => `- ${t}`)] : []),
+        ...(Object.keys(notSaved).length
+          ? ['', '## What the next run will not know', ...Object.values(notSaved).map((n) => `- ${n} The next run of ${SLUG} may do finished work again.`)]
+          : []),
         ...(open.length ? ['', '## Open findings', ...open] : []),
         ...(result.minor.length ? ['', '## Minor findings (no fixer was sent)', ...result.minor.map((m) => `- ${m}`)] : []),
         '',
