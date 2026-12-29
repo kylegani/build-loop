@@ -134,7 +134,8 @@ async function signedInRepo(screens = {}) {
   repos.push(repo)
   repo.write('.loop/port', String(port))
   const shoot = (routes) => {
-    const result = repo.run('shoot.mjs', ['--routes', routes])
+    // No shoot here takes long, so one that hangs fails its test instead of holding it up.
+    const result = repo.run('shoot.mjs', ['--routes', routes], { timeout: 30_000 })
     assert.ok(result.json, result.stdout + result.stderr)
     return result.json
   }

@@ -1,6 +1,7 @@
 // Tests for scripts/loop/run.mjs on a throwaway repository.
 //   node --test scripts/loop/run.test.mjs
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -259,13 +260,16 @@ setInterval(() => { try { process.kill(tied, 0) } catch { process.exit(0) } }, 1
     assert.equal(lines().length, 1)
   })
 
-  it('until nothing was heard from the run for 2 hours, when it ended without finish', async () => {
+  const ended = [
+    ['nothing was heard from the run for 2 hours', { heartbeat: new Date(Date.now() - 121 * 60_000).toISOString() }],
+    ['the session that started the run ended', { pid: spawnSync('true').pid }],
+  ]
+  for (const [why, change] of ended) it(`until ${why}, when it ended without finish`, async () => {
     const { r, start, lines } = awakeRepo()
     assert.equal(start().json?.ok, true)
     assert.ok(await soon(() => lines().length === 1), 'caffeinate never started')
     const file = join(r.root, '.loop/active/s.json')
-    const heartbeat = new Date(Date.now() - 121 * 60_000).toISOString()
-    r.write('.loop/active/s.json', JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), heartbeat }))
+    r.write('.loop/active/s.json', JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), ...change }))
     assert.ok(await soon(() => !alive(Number(lines()[0].split(' ')[0]))), 'it holds a Mac awake for a dead run')
   })
 

@@ -1403,8 +1403,17 @@ const ownerArgs = (more) => ({ goal: 'g', flow: 'owner', stages: ALL, tasks: [ta
   const r = await runLoop(ownerArgs({ tasks: [task('a', { ui: false, files }), task('x', { ui: false, dependsOn: ['a'] })] }), behaviour)
   const p = r.prompts['own:follow-1-pass2'] || ''
   check(
-    "a follow-up also owns the test beside its file, and stays a small change",
+    'a follow-up also owns the test beside its file',
     /only these: src\/a\.server\.ts, src\/a\.test\.ts\n/.test(p) && /You also own the tests beside them/.test(p),
+  )
+  const both = ['src/a.server.ts', 'src/b.ts'].map((file) => ({ file, change: 'rename' }))
+  const waves = await runLoop(
+    { goal: 'g', stages: ['build'], tasks: [task('a', { areas: ['ui', 'auth'], files: [...files, 'src/b.test.ts'] })] },
+    { build: { a: () => built('a', { followUps: both }) } },
+  )
+  check(
+    'and stays a small change on the cheaper model when only tests were added to it',
+    /src\/a\.test\.ts, src\/b\.test\.ts\n/.test(waves.prompts['build:follow-1'] || '') && waves.models['build:follow-1'] === 'sonnet',
   )
 }
 {
@@ -1502,7 +1511,8 @@ const section = (text, title) => ((text.replaceAll('\\n', '\n').split(`## ${titl
     /Gate words failed\. The document step has settled what it found/.test(handback(failing)) &&
       !/## Open findings/.test(handback(failing)) &&
       /tidy the helper/.test(section(handback(failing), 'Left by reviews and fixers')) &&
-      !/old route/.test(failing.prompts['control:state-document'].split('The JSON:')[1]) &&
+      /tidy the helper/.test(failing.prompts['control:state-document'] || '') &&
+      !/old route/.test((failing.prompts['control:state-document'] || '').split('The JSON:')[1]) &&
       !failing.calls.includes('approve'),
   )
   const invented = await runLoop(args, { gates: words, risk: ['money: x'], document: () => ({ settled: [{ id: 'O99', how: 'x' }, { id: 'O1', how: '' }] }) })
