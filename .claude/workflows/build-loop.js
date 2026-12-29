@@ -504,10 +504,20 @@ const BUILD = {
   },
   required: ['id', 'status', 'changedFiles', 'notes', 'conventions', 'followUps'],
 }
+const OWNER_STATUS = {
+  type: 'string',
+  enum: ['done', 'partial', 'blocked', 'already-done', 'later'],
+  description:
+    'partial: say what is left in notes. For a follow-up task only: already-done (the change is on the branch; notes say where) or later (it belongs to a later part; notes say what that part has to do)',
+}
 const OWNED = {
   type: 'object',
   properties: {
-    tasks: { type: 'array', items: BUILD, description: 'One result per task you were given' },
+    tasks: {
+      type: 'array',
+      items: { ...BUILD, properties: { ...BUILD.properties, status: OWNER_STATUS } },
+      description: 'One result per task you were given',
+    },
     checks: {
       type: 'string',
       description: 'Each check you ran (the check script, unit tests, end-to-end suites) and its last result',
@@ -653,7 +663,8 @@ const RISK_PATTERNS = Object.values(CONFIG.riskPaths || {}).flat().map((p) => ne
 // Minerva's first feature, one-edit follow-ups among them. Retries still move
 // to the strong model.
 const onRiskPath = (t) => (t.files || []).some((f) => RISK_PATTERNS.some((p) => p.test(f)))
-const smallFollowUp = (t) => (t.followUp || String(t.id).startsWith('follow-')) && (t.files || []).length <= 2 && !t.designRisk
+const isFollowUp = (t) => Boolean(t.followUp) || String(t.id).startsWith('follow-')
+const smallFollowUp = (t) => isFollowUp(t) && (t.edits ?? (t.files || []).length) <= 2 && !t.designRisk
 const marksOf = (t) =>
   smallFollowUp(t)
     ? [...(onRiskPath(t) ? ['risk'] : [])]
@@ -799,6 +810,8 @@ const result = {
   decisions: [],
   waitingOnOwner: false,
   docFollowUps: [],
+  // Follow-ups an owner said belong to a later part, each with its note.
+  later: [],
   optionalFollowUps: [],
   checks: null,
   ci: null,
@@ -1066,6 +1079,10 @@ try {
   // --- Build -------------------------------------------------------------------
   const done = new Set()
   const blocked = new Set()
+  // Follow-ups their owner closed without building: the change was there
+  // already, or it belongs to a later part (those are in result.later).
+  const closed = new Set()
+  const forLater = new Set()
   // Why each blocked task stopped, from its builder's or owner's notes, so the
   // log, the state and the report can say it.
   const blockedWhy = {}
@@ -1093,7 +1110,7 @@ try {
         // Only the follow-up tasks this run made: the planned tasks' briefs are
         // in tasks.json already, and the runner wrote them all out again with
         // every save.
-        pendingTasks: tasks.filter((t) => !done.has(t.id) && (t.followUp || t.id.startsWith('follow-'))),
+        pendingTasks: tasks.filter((t) => !done.has(t.id) && isFollowUp(t)),
       },
       `state-${wave}`,
     )
@@ -1121,7 +1138,7 @@ try {
 
 ${t.brief}
 
-You own these files and folders, and only these: ${t.files.join(', ')}
+You own these files and folders, and only these: ${t.files.join(', ')}${isFollowUp(t) ? '\nYou also own the tests beside them (the same name with .test or .spec), whether or not they exist yet.' : ''}
 Readiness answers for this task: ${t.readiness || `none given: hold the task to ${CONFIG.readiness}`}
 Acceptance:${(t.acceptance || []).map((a) => `\n- ${a}`).join('')}`
   const hasResearch = (t) => (t.researchDocs || []).filter(Boolean).length > 0
@@ -1187,6 +1204,14 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
 
   const absorb = (t, r) => {
     if (r && r.status === 'done') done.add(t.id)
+    else if (r && isFollowUp(t) && ['already-done', 'later'].includes(r.status)) {
+      done.add(t.id)
+      closed.add(t.id)
+      if (r.status === 'later') {
+        forLater.add(t.id)
+        result.later.push(`${(t.acceptance || []).join('; ') || t.title}: ${r.notes}`)
+      }
+    }
     // Wound down near a usage limit is no strike against the task, within reason.
     else if (r && r.status === 'partial' && (r.woundDown ? (t.windDowns = (t.windDowns || 0) + 1) < 5 : (t.partials = (t.partials || 0) + 1) < 2))
       t.brief += `\n\nAn earlier attempt stopped early. What it said was left: ${r.notes}`
@@ -1225,6 +1250,13 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         : /^\s*tests gate\b|--repeat-each/i.test(f.change)
           ? 'tests'
           : null
+  // The tests of these files that the task owning them lists: the same name
+  // up to its first dot (list.server.ts and list.test.ts).
+  const testsBeside = (files, owner) => {
+    const stem = (f) => f.split('/').pop().split('.')[0]
+    const isTest = (f) => /\.(test|spec)\.\w+$/.test(f)
+    return ((owner && owner.files) || []).filter((f) => isTest(f) && files.some((x) => !isTest(x) && stem(x) === stem(f)))
+  }
   const followUpTasks = () => {
     const groups = {}
     for (const f of openFollowUps.splice(0)) {
@@ -1254,7 +1286,9 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
         followUp: true,
         title: `Follow-ups in ${files.join(', ')}`,
         brief: `Make these changes other builders needed:\n${items.map((f) => `- ${f.file}: ${f.change} (from ${f.from})`).join('\n')}`,
-        files,
+        // Tests ship with the code, so the task owns those beside its files too.
+        files: [...new Set([...files, ...testsBeside(files, owner)])],
+        edits: files.length,
         dependsOn: [],
         areas: owner ? owner.areas : [],
         sections: owner ? owner.sections : [],
@@ -1337,7 +1371,7 @@ When the code is written, ${builderChecks(t)}. Don't typecheck the whole project
     // workflow can't start a subagent of its own.
     const ownerPrompt = (t) => `You own task ${taskBrief(t)}
 
-Build it, prove it with tests, and commit it. Prepared reading: \`${contextCmd(t)}\`${hasResearch(t) ? `\n${RESEARCH_RULE}` : ''}
+${isFollowUp(t) ? `Another agent asked for this. Look at the branch as it is now before you change anything. If the change is there already, change nothing and return status "already-done", with the commit or line that shows it in notes. If it belongs to a later part and not to this run, change nothing and return status "later", with what that part has to do in notes. Otherwise build it.\n\n` : ''}Build it, prove it with tests, and commit it. Prepared reading: \`${contextCmd(t)}\`${hasResearch(t) ? `\n${RESEARCH_RULE}` : ''}
 
 How to work:
 1. Run the prepared-reading command and read the file it writes: it replaces reading the docs in full. If an earlier owner left work (\`git log --oneline ${DIFF_BASE}..HEAD\`, \`git status\`), carry on from it.
@@ -1406,7 +1440,7 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         }
         absorb(t, r)
       }
-      const built = group.filter((t) => done.has(t.id))
+      const built = group.filter((t) => done.has(t.id) && !closed.has(t.id))
       if (!built.length) return
       const name = built.map((t) => t.id).join('+')
       const review = await runWhole(
@@ -1424,8 +1458,11 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
         )
       } else if (review) log(`${name}: the fresh review found nothing`)
     }
-    for (let pass = 0; FLOW === 'owner' && pass < 2 && !stopped && remaining().length && allowance > 0; pass++) {
-      const groups = groupsOf(remaining())
+    // Two passes for the planned tasks, and a third for follow-ups alone. What
+    // is left after it goes to the hand-back, not to more owners.
+    const forPass = (pass) => (pass < 2 ? remaining() : remaining().filter(isFollowUp))
+    for (let pass = 0; FLOW === 'owner' && pass < 3 && !stopped && forPass(pass).length && allowance > 0; pass++) {
+      const groups = groupsOf(forPass(pass))
       log(`Owners${pass ? ` (pass ${pass + 1})` : ''}: ${groups.map((g) => g.map((t) => t.id).join(' > ')).join(' | ')}`)
       const suffix = pass ? `-pass${pass + 1}` : ''
       groupsLeft = groups.length
@@ -1545,9 +1582,22 @@ A fresh reviewer reads the group's change after its last owner, so don't review 
   const allBuilt =
     !has('build') ||
     (!unseen.length &&
-      leftOut.every((t) => waitsOnBlocked(t)) &&
+      // In the owner flow an unbuilt follow-up never keeps the finished work
+      // from its checks and gates.
+      leftOut.every((t) => waitsOnBlocked(t) || (FLOW === 'owner' && isFollowUp(t))) &&
       (!leftOut.length || tasks.some((t) => done.has(t.id))))
-  const checked = tasks.filter((t) => !leftOut.includes(t))
+  const checked = tasks.filter((t) => !leftOut.includes(t) && !forLater.has(t.id))
+  const notBuilt = [...leftOut.filter((t) => !isFollowUp(t)).map((t) => t.id), ...unseen]
+  const followUpsLeft = leftOut.filter(isFollowUp)
+  // Why no gate judged this change, or null when one did.
+  const noGateRan = () =>
+    result.gates.some((g) => !g.noResult)
+      ? null
+      : !has('verify')
+        ? 'this run left the verify stage out.'
+        : !allBuilt
+          ? `planned work is left to build (${notBuilt.join(', ') || leftOut.map((t) => t.id).join(', ')}).`
+          : result.verifyStopped || result.gates.map((g) => g.summary).join(' ') || 'none of the gates asked for applied to it.'
   const projects = [...new Set(checked.flatMap((t) => t.projects || []))]
   const uiTasks = checked.filter((t) => t.ui)
   const apiTasks = checked.filter((t) => (t.areas || []).includes('api'))
@@ -1880,7 +1930,8 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
   if (has('verify') && !stopped && going) {
     if (!allBuilt) log('Verify skipped: tasks are left to build. Run again with the same slug to finish them, then verify.')
     else {
-      if (leftOut.length) log(`Verify runs without the blocked work: ${leftOut.map((t) => t.id).join(', ')}`)
+      if (leftOut.length)
+        log(`Verify runs without the ${leftOut.every((t) => waitsOnBlocked(t)) ? 'blocked' : 'unbuilt'} work: ${leftOut.map((t) => t.id).join(', ')}`)
       phase('Checks')
       const base = await takeBase('update')
       if (base.reason) result.verifyStopped = base.reason
@@ -2046,7 +2097,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
     phase('Document')
     result.report = await run(
       'integrator',
-      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory. If you run the check script yourself, run ${RUN_CHECKS}.\nChecks: ${checksText(result.checks)}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}${Object.values(notSaved).map((n) => `\n${n}`).join('')}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}\nMinor findings (for ${OWNER}; no fixer was sent): ${result.minor.join('; ') || 'none'}`,
+      `Close the run. Record every convention, pattern and decision it set in the doc the project keeps it in (${DOCS}), if no one has. Make these documentation changes builders asked for, if they still apply:\n${result.docFollowUps.map((d) => `- ${d}`).join('\n') || '- none'}\nThen write the run report for ${OWNER}: what the run did, what it found, what it suggests, in plain words. Return it as report with reportPath ${RUN_DIR}/report.md, and don't write that file yourself: a subagent writing a report file is refused, so the loop saves and commits it after you. Commit the docs and the run folder as ${CONFIG.commitStyle === 'conventional' ? '`docs(loop): ...`' : 'one commit'}${TRAILER}. Take check results from what is listed here, not from memory. If you run the check script yourself, run ${RUN_CHECKS}.\nChecks: ${checksText(result.checks)}\n${ciText()}\nGates:\n${result.gates.map((g) => `- ${g.gate}: ${g.pass ? 'pass' : 'FAIL'}: ${g.summary}`).join('\n') || '- none ran'}\nBuilt:\n${result.built.map((b) => `- ${b.id} (${b.status}): ${b.notes}`).join('\n') || '- nothing'}\nNot done: ${(result.notDone || []).join(', ') || 'none'}${Object.values(notSaved).map((n) => `\n${n}`).join('')}\nFor a later part (record it where the project keeps such notes): ${result.later.join('; ') || 'none'}\nDecisions for ${OWNER}: ${result.decisions.join('; ') || 'none'}\nOpen follow-ups: ${result.followUpsOpen.map((f) => `${f.file}: ${f.change}`).join('; ') || 'none'}\nFollow-ups from rechecks: ${(result.gateFollowUps || []).join('; ') || 'none'}\nOptional follow-ups (notes, not built): ${result.optionalFollowUps.join('; ') || 'none'}\nMinor findings (for ${OWNER}; no fixer was sent): ${result.minor.join('; ') || 'none'}`,
       { label: 'document', phase: 'Document', schema: DOC },
     )
     // The categories run's report was refused when the agent wrote it, and the
@@ -2065,7 +2116,9 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
   }
 
   // --- Approve: merge and check the deployed site, or hand back -------------------
-  if (has('approve') && !stopped && allBuilt && going) {
+  // A run with planned work left is handed back too: it used to end here with
+  // no checks, no gate and no word to the owner about either.
+  if (has('approve') && !stopped && going) {
     phase('Approve')
     const risk = await control(`node scripts/loop/ship.mjs risk --slug ${SLUG} --base ${DIFF_BASE}`, 'risk', 'Approve')
     // Reasons that make the hand-back certain. The approver may add a reason
@@ -2078,10 +2131,11 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
         ? [`Could not run here: ${result.checks.couldNotRun.map((c) => `${c.check} (${c.output.trim().slice(-200)})`).join('; ')}. That says nothing about the code.`]
         : []),
       ...(!ciPassed(result.ci) ? [`CI is ${result.ci ? result.ci.state : 'not run'}${result.ci && result.ci.reason ? `: ${result.ci.reason}` : ''}`] : []),
-      ...(result.verifyStopped ? [`No gate ran: ${result.verifyStopped}`] : []),
+      ...(noGateRan() ? [`No review gate ran: ${noGateRan()}`] : []),
       ...result.gates.filter(failed).map((g) => `Gate ${g.gate} fails: ${g.summary}`),
       ...result.decisions.map((d) => `Decision open: ${d}`),
-      ...(leftOut.length ? [`Not built: ${leftOut.map((t) => t.id).join(', ')}`] : []),
+      ...(notBuilt.length ? [`Not built: ${notBuilt.join(', ')}`] : []),
+      ...(followUpsLeft.length ? [`Follow-ups not built: ${followUpsLeft.map((t) => t.id).join(', ')}`] : []),
     ]
     // The gates and fix rounds can take hours, and another run can merge in
     // that time. Take it in and check the two together before a merge.
@@ -2123,6 +2177,7 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
           ...g.uncovered.map((u) => `- [untested, ${g.gate}] ${u}`),
         ])
       const text = [
+        ...(noGateRan() ? [`No review gate ran on this change: ${noGateRan()}`, ''] : []),
         `# Handed back to ${OWNER}`,
         '',
         `The build loop did not merge this change. ${reasons.length === 1 ? 'This reason sends' : 'These reasons send'} it back:`,
@@ -2135,6 +2190,14 @@ Fix every finding above, starting from its evidence. If one is wrong, say why in
           ? ['', '## What the next run will not know', ...Object.values(notSaved).map((n) => `- ${n} The next run of ${SLUG} may do finished work again.`)]
           : []),
         ...(open.length ? ['', '## Open findings', ...open] : []),
+        ...(followUpsLeft.length
+          ? [
+              '',
+              '## Follow-ups not built',
+              ...followUpsLeft.map((t) => `- ${t.id} (${blocked.has(t.id) ? `blocked: ${blockedWhy[t.id]}` : 'not reached'}), in ${t.files.join(', ')}: ${(t.acceptance || []).join('; ') || t.title}`),
+            ]
+          : []),
+        ...(result.later.length ? ['', '## For a later part', ...result.later.map((l) => `- ${l}`)] : []),
         ...(result.minor.length ? ['', '## Minor findings (no fixer was sent)', ...result.minor.map((m) => `- ${m}`)] : []),
         '',
         'The loop wrote this hand-back itself, with no approver: an approver may add a reason to hand back but never remove one, so it could not change the outcome.',

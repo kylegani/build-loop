@@ -1361,6 +1361,96 @@ const major = (problem, where = 'src/x.ts:4', severity = 'major') => ({ severity
   )
 }
 
+// --- Follow-ups in the owner flow -----------------------------------------------------
+const owned = (id, more) => ({ tasks: [built(id, more)], checks: 'ok' })
+const asksFor = (file, change) => ({ followUps: [{ file, change }] })
+const ownerArgs = (more) => ({ goal: 'g', flow: 'owner', stages: ALL, tasks: [task('a', { ui: false })], ...more })
+{
+  // Seven planned tasks were done, and five follow-ups nobody reached kept the
+  // checks, every gate and the approver from running.
+  const chain = { a: 'lib/one.ts', 'follow-1': 'lib/two.ts', 'follow-2': 'lib/three.ts' }
+  const r = await runLoop(ownerArgs(), { owner: (id) => owned(id, chain[id] ? asksFor(chain[id], `change ${chain[id]}`) : {}) })
+  check(
+    'follow-ups get a third pass, and one still left then stops no gate',
+    r.calls.includes('own:follow-2-pass3') &&
+      !r.calls.some((c) => c.startsWith('own:follow-3')) &&
+      ['control:checks', 'gate:tests', 'gate:access'].every((c) => r.calls.includes(c)),
+  )
+  check(
+    'the follow-up left over is an open item in the hand-back, and nothing merges over it',
+    /## Follow-ups not built\n- follow-3 \(not reached\).*change lib\/three\.ts/.test(handback(r).replaceAll('\\n', '\n')) &&
+      !r.calls.includes('approve'),
+  )
+}
+{
+  const partial = (id) => owned(id, id === 'a' ? { status: 'partial', notes: 'half', woundDown: true } : {})
+  const r = await runLoop(ownerArgs({ tasks: [task('a', { ui: false }), task('b', { ui: false })] }), { owner: partial })
+  const text = handback(r)
+  check(
+    'a planned task left over gets no third pass and still stops the gates',
+    !r.calls.some((c) => /pass3/.test(c)) && !r.calls.some((c) => c.startsWith('gate:')),
+  )
+  check(
+    "and the hand-back's first line says no gate ran and why",
+    /"text":"No review gate ran on this change: planned work is left to build \(a\)/.test(text),
+  )
+}
+{
+  // A follow-up owned the file it named and never its test, so owners left the
+  // test out, and one fixer could do nothing about a failing one.
+  const files = ['src/a.server.ts', 'src/a.test.ts', 'src/ab.test.ts', 'src/b.ts']
+  const behaviour = { owner: (id) => owned(id, id === 'x' ? asksFor('src/a.server.ts', 'return the count') : {}) }
+  const r = await runLoop(ownerArgs({ tasks: [task('a', { ui: false, files }), task('x', { ui: false, dependsOn: ['a'] })] }), behaviour)
+  const p = r.prompts['own:follow-1-pass2'] || ''
+  check(
+    "a follow-up also owns the test beside its file, and stays a small change",
+    /only these: src\/a\.server\.ts, src\/a\.test\.ts\n/.test(p) && /You also own the tests beside them/.test(p),
+  )
+}
+{
+  // Three of five follow-ups that stopped the gates were on the branch already,
+  // and one asked for work in a later part, which its owner could only refuse.
+  const answers = {
+    a: { followUps: [{ file: 'lib/x.ts', change: 'add the test' }, { file: 'app/y.ts', change: 'Part 3: page the list' }] },
+    'follow-1': { status: 'already-done', notes: 'commit 71b387e has it' },
+    'follow-2': { status: 'later', notes: 'part 3 pages the list' },
+  }
+  const r = await runLoop(ownerArgs(), { owner: (id) => owned(id, answers[id]), risk: ['money: x'] })
+  const saved = r.prompts['control:state-owners-2'] || ''
+  check(
+    "a follow-up's owner is told it may find the change made already, or meant for a later part",
+    /status "already-done"/.test(r.prompts['own:follow-1-pass2'] || '') && !/already-done/.test(r.prompts['own:a']),
+  )
+  check(
+    'both answers close the follow-up, with no review and nothing left to build',
+    r.out.notDone.length === 0 &&
+      /"follow-1":\{"status":"done"\}/.test(saved) &&
+      /"follow-2":\{"status":"done"\}/.test(saved) &&
+      /"pendingTasks":\[\]/.test(saved) &&
+      !r.calls.some((c) => c.startsWith('review:follow')),
+  )
+  check(
+    'one for a later part is a note in the hand-back and the report, and no gate looks for it',
+    /## For a later part/.test(handback(r)) &&
+      /part 3 pages the list/.test(handback(r)) &&
+      /part 3 pages the list/.test(r.prompts.document) &&
+      !/Part 3: page the list/.test(r.prompts['gate:tests']) &&
+      /add the test/.test(r.prompts['gate:tests']),
+  )
+  const planned = await runLoop(ownerArgs(), { owner: (id) => owned(id, { status: 'later', notes: 'not now' }) })
+  check('a planned task has no such way out', planned.out.notDone.some((n) => /^a \(blocked: not now/.test(n)))
+}
+{
+  const first = (r) => (handback(r).match(/"text":"(.*?)\\n/) || [])[1] || ''
+  const args = { goal: 'g', stages: ALL, tasks: [task('a')] }
+  const stopped = await runLoop(args, { update: () => ({ ok: false, stage: 'dirty', reason: 'notes.txt is not committed' }) })
+  check("when verify stops before the gates, the hand-back's first line gives the reason", /^No review gate ran on this change: .*notes\.txt is not committed/.test(first(stopped)))
+  const none = await runLoop({ ...args, stages: ['build', 'verify', 'approve'], gates: ['nothing'] })
+  check('a run in which no gate applied is handed back, never merged', /^No review gate ran on this change/.test(first(none)) && !none.calls.includes('approve'))
+  const ran = await runLoop(args, { risk: ['money: x'] })
+  check('and with the gates run it starts as before', /^# Handed back to Sam/.test(first(ran)))
+}
+
 // --- Quoting -------------------------------------------------------------------------
 {
   // Task ids, sections, file names and research paths come from agents and went
